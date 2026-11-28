@@ -1,0 +1,9 @@
+﻿flowchart LR
+    A["mCube BLE Wristband / Simulator<br/>(AuraLoopBridge Kotlin App)"] -->|REST POST /ingest<br/>WS /ws/telemetry<br/>TCP :8001 / LSL| B["stream_ingest.py & api_bridge.py<br/>FastAPI :8000<br/>O(1) deque(maxlen=300) + Pydantic v2"]
+    B --> C["extractor.py + indian_dataset_loader.py<br/>Strict 14-Parameter Math<br/>(8 Live HR/Signal + 6 Closed-Loop)"]
+    C --> D["bayes_engine.py<br/>Log-Space Discrete Bayes Updater<br/>Shannon Entropy H & Info Gain<br/>Thompson Sampling & UCB1 Bandit"]
+    D -->|convergence_log.csv| E["logs/convergence_log.csv"]
+    D <-->|Tool Calling| F["agent.py<br/>OpenAI API -> gpt-6-luna<br/>Responses API + previous_response_id"]
+    C --> G["app.py + wristband_interface.py<br/>3-Column Streamlit Command Center<br/>@st.fragment(run_every='1s')"]
+    D --> G
+    F --> G

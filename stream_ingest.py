@@ -1,17 +1,25 @@
 ﻿"""
-stream_ingest.py — Multi-protocol real-time telemetry hub supporting:
-1. FastAPI REST (POST /ingest)
+stream_ingest.py
+High-throughput telemetry receiver supporting:
+1. REST (POST /ingest)
 2. WebSocket (WS /ws/telemetry)
-3. Local TCP JSON Socket listener (TCP :8001)
-4. Optional non-blocking pylsl inlet listener
-5. O(1) collections.deque(maxlen=300) ring buffer + Synthetic Wristband Streamer
+3. Local TCP JSON Socket (TCP :8001)
+4. Lab Streaming Layer (pylsl)
+5. Synthetic Wristband Streamer (Rest, Stress, Recovery)
 """
 from __future__ import annotations
-import json, math, socket, threading, time
+
+import json
+import math
+import socket
+import threading
+import time
 from collections import deque
 from datetime import datetime, timezone
 from typing import Any, Deque, Dict, List, Optional
+
 import numpy as np
+
 from extractor import extract_14_parameters
 
 try:
@@ -21,19 +29,18 @@ except Exception:
     pylsl = None
     HAS_PYLSL = False
 
+
 class MultiProtocolStreamHub:
     def __init__(self, tcp_port: int = 8001, auto_start_daemons: bool = False, seed: int = 42) -> None:
         self.tcp_port = int(tcp_port)
         self.rng = np.random.default_rng(seed)
         self._lock = threading.RLock()
 
-        # O(1) Ring Buffers (maxlen=300)
         self.hr_ring: Deque[float] = deque(maxlen=300)
         self.ts_ring: Deque[float] = deque(maxlen=300)
         self.resting_hr_ring: Deque[float] = deque(maxlen=120)
         self.packet_ring: Deque[Dict[str, Any]] = deque(maxlen=300)
 
-        # Subjective & Session state (Group B parameters)
         self.pre_session_hr: float = 86.4
         self.subjective_stress_rating: float = 3.5
         self.subjective_relaxation_rating: float = 7.8
@@ -51,9 +58,7 @@ class MultiProtocolStreamHub:
 
     def _seed_initial_windows(self) -> None:
         now = time.time()
-        # 30s resting baseline calibration window (~74.2 BPM with low dispersion)
         rest_series = 74.2 + 1.1 * np.sin(np.linspace(0, 4.0 * np.pi, 30)) + self.rng.normal(0.0, 0.45, size=30)
-        # 60s active intervention recovery window (decelerating from 86.4 BPM to 75.8 BPM)
         t = np.arange(60, dtype=float)
         decay_curve = 75.4 + 11.0 * np.exp(-t / 18.0) + 1.4 * np.sin(2.0 * np.pi * (t / 12.0)) + self.rng.normal(0.0, 0.35, size=60)
 
@@ -76,7 +81,6 @@ class MultiProtocolStreamHub:
         adherence_pct: float = 98.0,
         perceived_eff: float = 8.8,
     ) -> Dict[str, Any]:
-        """Generate realistic 60s synthetic wristband HR window for Rest, Stress, or Recovery."""
         now = time.time()
         t = np.arange(60, dtype=float)
         st_mode = state.strip().lower()
@@ -175,7 +179,6 @@ class MultiProtocolStreamHub:
         )
 
     def start_tcp_listener(self) -> None:
-        """Background daemon listening for JSON lines on local TCP :8001."""
         def _tcp_worker() -> None:
             try:
                 srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -189,13 +192,16 @@ class MultiProtocolStreamHub:
                         if data:
                             payload = json.loads(data.decode("utf-8").strip().splitlines()[0])
                             hr = float(payload.get("current_hr_bpm", payload.get("hr_bpm", 76.0)))
-                            self.ingest_packet(device_name=payload.get("device_name", "TCP-Band"), current_hr_bpm=hr, protocol=f"TCP :{self.tcp_port}")
+                            self.ingest_packet(
+                                device_name=payload.get("device_name", "TCP-Band"),
+                                current_hr_bpm=hr,
+                                protocol=f"TCP :{self.tcp_port}",
+                            )
             except Exception:
                 return
         threading.Thread(target=_tcp_worker, daemon=True).start()
 
     def start_lsl_listener(self) -> None:
-        """Optional non-blocking pylsl inlet listener (skipped if pylsl is absent)."""
         if not HAS_PYLSL or pylsl is None:
             return
         def _lsl_worker() -> None:

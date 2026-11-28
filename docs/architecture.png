@@ -1,0 +1,63 @@
+from pathlib import Path
+import matplotlib.pyplot as plt
+import matplotlib.patches as patches
+
+Path("docs").mkdir(exist_ok=True)
+
+fig, ax = plt.subplots(figsize=(16, 7), dpi=200)
+fig.patch.set_facecolor("#F5F5F2")
+ax.set_facecolor("#F5F5F2")
+ax.set_xlim(0, 16)
+ax.set_ylim(0, 7)
+ax.axis("off")
+
+def draw_card(x, y, w, h, title, body, accent="#111111"):
+    box = patches.FancyBboxPatch(
+        (x, y), w, h,
+        boxstyle="round,pad=0.12,rounding_size=0.22",
+        linewidth=1.5, edgecolor="#DCDCD6", facecolor="#FFFFFF"
+    )
+    ax.add_patch(box)
+    ax.plot([x + 0.15, x + w - 0.15], [y + h - 0.55, y + h - 0.55], color="#EBEBE6", lw=1.2)
+    ax.text(x + 0.25, y + h - 0.32, title, fontsize=11, fontweight="bold", color=accent, va="center")
+    ax.text(x + 0.25, y + h - 0.85, body, fontsize=9.2, color="#3F3F3C", va="top", linespacing=1.45)
+
+def arrow(x1, y1, x2, y2, color="#111111", style="->"):
+    ax.annotate("", xy=(x2, y2), xytext=(x1, y1),
+                arrowprops=dict(arrowstyle=style, color=color, lw=1.8))
+
+ax.text(0.4, 6.45, "AURALOOP // CLOSED-LOOP BAYESIAN BIOMETRIC ARCHITECTURE",
+        fontsize=15, fontweight="bold", color="#111111")
+ax.text(0.4, 6.10, "mCube BLE Wristband -> FastAPI :8000 -> Strict 14-Parameter Math -> Discrete Bayes + Bandit -> gpt-6-luna Responses API -> Streamlit",
+        fontsize=10, color="#3F3F3C")
+
+draw_card(0.4, 3.3, 3.0, 2.3, "1. EDGE TELEMETRY",
+          "AuraLoopBridge (Kotlin)\nmcube-sdk.aar BLE stream\nREST /ingest | WS /ws/telemetry\nTCP :8001 | LSL pylsl\nSynthetic Simulator fallback", "#D71921")
+
+draw_card(4.0, 3.3, 3.1, 2.3, "2. INGEST & 14-PARAM MATH",
+          "api_bridge.py + stream_ingest.py\nO(1) deque(maxlen=300)\nextractor.py (NumPy/SciPy)\n8 Live HR/Signal Params\n6 Closed-Loop Params", "#111111")
+
+draw_card(7.7, 3.3, 3.6, 2.3, "3. BAYES & BANDIT ENGINE",
+          "bayes_engine.py\nH1 Stress / H2 Fatigue / H3 Baseline\nLog-space Gaussian likelihoods\nShannon Entropy H minimization\nThompson Sampling + UCB1", "#0F766E")
+
+draw_card(11.9, 3.3, 3.7, 2.3, "4. GPT-6 LUNA AGENT",
+          "agent.py (OpenAI Responses API)\nmodel='gpt-6-luna'\nprevious_response_id memory\n5 strict function tools\nPushback & 60s micro-RCT control", "#D71921")
+
+draw_card(4.0, 0.5, 7.3, 2.1, "5. 3-COLUMN STREAMLIT COMMAND CENTER (app.py + wristband_interface.py)",
+          "Left: @st.fragment(run_every='1s') Live HR waveform & 8 live metrics  |  "
+          "Middle: Posteriors, Entropy, Bandit table, 14-Param Matrix  |  "
+          "Right: Persistent 2-way gpt-6-luna chat & 2-Loop Guided Demo", "#111111")
+
+draw_card(11.9, 0.5, 3.7, 2.1, "6. LOGS & NORMS",
+          "data/indian_norms/ (MGIMS, South India)\nlogs/convergence_log.csv\nFormula-injection-safe export\n>= 85% confidence in >= 2 loops", "#0F766E")
+
+arrow(3.52, 4.45, 3.88, 4.45)
+arrow(7.22, 4.45, 7.58, 4.45)
+arrow(11.42, 4.45, 11.78, 4.45, style="<->")
+arrow(9.5, 3.18, 9.5, 2.72)
+arrow(13.75, 3.18, 13.75, 2.72, color="#0F766E")
+arrow(5.55, 3.18, 5.55, 2.72)
+
+plt.tight_layout()
+plt.savefig("docs/architecture.png", dpi=200, facecolor="#F5F5F2")
+print("Saved docs/architecture.png")

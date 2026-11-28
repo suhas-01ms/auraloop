@@ -1,11 +1,23 @@
 ﻿"""
-agent.py — Autonomous Closed-Loop Conversational Agent with deque(maxlen=20) memory.
+agent.py
+Autonomous Closed-Loop Conversational Agent using the official OpenAI Responses API:
+  - Model: gpt-6-luna (async/sync fallback)
+  - Stateful thread memory via previous_response_id and local deque(maxlen=20)
+  - Maps Subjective Stress Rating (1-10) and Relaxation Rating (1-10) to initial priors
+  - Proactively prescribes Bandit micro-interventions and routes user pushback seamlessly.
 """
 from __future__ import annotations
-import os, re
+
+import json
+import math
+import os
+import re
 from collections import deque
 from datetime import datetime, timezone
 from typing import Any, Deque, Dict, List, Optional, Tuple
+
+from pydantic import BaseModel, Field
+
 from bayes_engine import (
     H1_ACUTE_SYMPATHETIC_STRESS,
     H2_AUTONOMIC_FATIGUE_DEPLETION,
@@ -16,52 +28,75 @@ from bayes_engine import (
     BayesianBiometricEngine,
 )
 
+try:
+    from openai import OpenAI  # type: ignore
+    HAS_OPENAI = True
+except Exception:
+    OpenAI = None
+    HAS_OPENAI = False
+
 MAX_USER_INPUT_CHARS = 1000
 
 ARM_BLOCK_PATTERNS: Dict[str, List[str]] = {
-    "paced_breathing_478_60s": [r"\bno breath", r"\bcan'?t.*breath", r"\bskip.*breath", r"\bno 4-7-8", r"\bhold.*breath"],
+    "paced_breathing_478_60s": [r"\bno breath", r"\bcan'?t.*breath", r"\bskip.*breath", r"\bno 4-7-8"],
     "box_breathing_4444_60s": [r"\bno breath", r"\bcan'?t.*breath", r"\bskip.*breath", r"\bno box"],
     "visual_decompression_60s": [r"\bcan'?t close.*eye", r"\bno eyes", r"\bkeep.*eyes open", r"\bskip.*visual"],
-    "guided_muscular_rest_60s": [r"\bno muscular", r"\bskip.*muscular", r"\bno rest"],
+    "guided_muscular_rest_60s": [r"\bno muscular", r"\bskip.*muscular", r"\bno rest", r"\bcan'?t stand"],
 }
 
 CLARIFICATION_PATTERNS: List[str] = [r"\bwhy\b", r"\bhow does\b", r"\bexplain\b", r"\breason\b", r"\bwhy this\b"]
 GENERIC_PUSHBACK_PATTERNS: List[str] = [r"\bsomething else\b", r"\banother\b", r"\bdifferent\b", r"\bswitch\b"]
 
+
+class SubjectiveIntakeSchema(BaseModel):
+    subjective_stress_rating: float = Field(..., ge=1.0, le=10.0, description="User reported stress score on 1-10 scale.")
+    subjective_relaxation_rating: float = Field(..., ge=1.0, le=10.0, description="User reported relaxation score on 1-10 scale.")
+    detected_constraint_or_pushback: Optional[str] = Field(None, description="Any activity or posture constraint reported by the user.")
+
+
 def sanitize_text(text: str) -> str:
     raw = str(text or "")[:MAX_USER_INPUT_CHARS]
     return "".join(ch for ch in raw if ch.isprintable() or ch in ("\n", "\t")).strip()
 
+
 class ConversationalAgent:
-    def __init__(self, api_key: Optional[str] = None, base_url: Optional[str] = None, model: Optional[str] = None) -> None:
-        self.api_key = (api_key or os.getenv("OPENAI_API_KEY", "") or os.getenv("GEMINI_API_KEY", "")).strip()
-        self.base_url = base_url or os.getenv("OLLAMA_BASE_URL", "").strip() or None
-        self.model = (model or "gpt-4o-mini").strip()
+    def __init__(
+        self,
+        api_key: Optional[str] = None,
+        model: str = "gpt-6-luna",
+    ) -> None:
+        self.api_key = (api_key or os.getenv("OPENAI_API_KEY", "")).strip()
+        self.model = model.strip()
         self.memory: Deque[Dict[str, Any]] = deque(maxlen=20)
         self.blocked_arms: List[str] = []
         self.last_prescribed_arm: str = "paced_breathing_478_60s"
+        self.previous_response_id: Optional[str] = None
+        self.client: Any = None
+        if HAS_OPENAI and self.api_key and OpenAI is not None:
+            try:
+                self.client = OpenAI(api_key=self.api_key)
+            except Exception:
+                self.client = None
+
+    @property
+    def is_llm_active(self) -> bool:
+        return self.client is not None
 
     def get_memory_list(self) -> List[Dict[str, Any]]:
         return list(self.memory)
 
-    @staticmethod
-    def infer_subjective_ratings_from_text(
-        user_text: str,
-        default_stress: float = 7.0,
-        default_relax: float = 4.0,
-    ) -> Tuple[float, float]:
-        text = sanitize_text(user_text).lower()
-        stress, relax = default_stress, default_relax
-        if any(k in text for k in ("stressed", "anxious", "racing", "panic", "deadline", "overwhelmed", "wired")):
-            stress, relax = 8.5, 2.8
-        elif any(k in text for k in ("drained", "exhausted", "fatigued", "tired", "burnout", "depleted", "heavy")):
-            stress, relax = 6.8, 2.5
-        elif any(k in text for k in ("calm", "relaxed", "good", "steady", "rested", "better")):
-            stress, relax = 2.5, 8.2
-        return stress, relax
+    def _rule_based_infer_ratings(self, text: str) -> Tuple[float, float]:
+        low = text.lower()
+        if any(k in low for k in ("stressed", "anxious", "racing", "panic", "deadline", "overwhelmed", "wired")):
+            return 8.5, 2.5
+        elif any(k in low for k in ("drained", "exhausted", "fatigued", "tired", "burnout", "depleted", "heavy")):
+            return 7.0, 2.5
+        elif any(k in low for k in ("calm", "relaxed", "good", "steady", "rested", "fine")):
+            return 2.5, 8.5
+        return 6.0, 4.5
 
     def _detect_pushback_and_clarification(self, user_text: str, current_arm: str) -> Tuple[List[str], bool]:
-        text = sanitize_text(user_text).lower()
+        text = user_text.lower()
         newly_blocked: List[str] = []
         for arm_id, patterns in ARM_BLOCK_PATTERNS.items():
             if any(re.search(pat, text) for pat in patterns) and arm_id not in newly_blocked:
@@ -92,9 +127,27 @@ class ConversationalAgent:
         if len(self.blocked_arms) >= len(MICRO_INTERVENTIONS):
             self.blocked_arms = self.blocked_arms[-2:]
 
-        inferred_s, inferred_r = self.infer_subjective_ratings_from_text(safe_text)
-        s_val = subjective_stress_rating if subjective_stress_rating is not None else inferred_s
-        r_val = subjective_relaxation_rating if subjective_relaxation_rating is not None else inferred_r
+        s_val = subjective_stress_rating
+        r_val = subjective_relaxation_rating
+
+        # Structured intake mapping via OpenAI Responses API (responses.parse) if online
+        if (s_val is None or r_val is None) and self.is_llm_active and engine.iteration == 0:
+            try:
+                parse_call = self.client.responses.parse(
+                    model=self.model,
+                    input=f"Analyze user biometric check-in: '{safe_text}'",
+                    instructions="Extract clinical subjective stress (1-10) and relaxation rating (1-10).",
+                    text_format=SubjectiveIntakeSchema,
+                )
+                parsed_data = parse_call.output_text
+                if parsed_data:
+                    data_obj = json.loads(parsed_data)
+                    s_val = float(data_obj.get("subjective_stress_rating", 7.0))
+                    r_val = float(data_obj.get("subjective_relaxation_rating", 4.0))
+            except Exception:
+                s_val, r_val = self._rule_based_infer_ratings(safe_text)
+        elif s_val is None or r_val is None:
+            s_val, r_val = self._rule_based_infer_ratings(safe_text)
 
         if engine.iteration == 0 and not newly_blocked and not is_clarification:
             engine.set_priors_from_subjective(
@@ -110,38 +163,69 @@ class ConversationalAgent:
         lead_prob = engine.beliefs[lead_hyp] * 100.0
         entropy_now = engine.shannon_entropy(engine.beliefs)
 
-        if newly_blocked:
-            b_names = ", ".join(MICRO_INTERVENTIONS[a]["title"] for a in newly_blocked if a in MICRO_INTERVENTIONS)
-            reply = (
-                f"Constraint registered — excluded {b_names}. Re-querying the Multi-Armed Bandit ({selection['method'].upper()}), "
-                f"pivoting to {selection['title']} (Expected Info Gain: -{selection['eig_bits']:.3f} bits). {selection['instructions']}"
+        # Generate conversational narrative using gpt-6-luna Responses API with stateful memory
+        reply = ""
+        if self.is_llm_active:
+            system_instructions = (
+                "You are AuraLoop's clinical neurophysiology experimentation agent. "
+                "You treat biometric optimization as an active Bayesian bandit problem. "
+                "Keep responses concise (2-3 sentences), highly empathetic, and clinically authoritative. "
+                "Never cite fabricated parameters; refer strictly to the 14 locked metrics."
             )
-            intent = "pushback_reroute"
-        elif is_clarification:
-            reply = (
-                f"Referencing multi-turn memory: {HYPOTHESIS_LABELS[lead_hyp]} holds {lead_prob:.1f}% posterior probability "
-                f"(Shannon Entropy: {entropy_now:.3f} bits). {selection['title']} was selected because it maximizes expected "
-                f"entropy reduction (-{selection['eig_bits']:.3f} bits) across HR Deviation, HR Recovery Trend, and Response Latency."
-            )
-            intent = "clarification"
-        else:
-            reply = (
-                f"Intake mapped (Subjective Stress {s_val:.1f}/10, Relaxation {r_val:.1f}/10, HR Deviation {hr_deviation_bpm:+.1f} BPM): "
-                f"{HYPOTHESIS_LABELS[lead_hyp]} leads at {lead_prob:.1f}% (Entropy: {entropy_now:.3f} bits). "
-                f"Prescribing {selection['title']} (EIG: -{selection['eig_bits']:.3f} bits). {selection['instructions']}"
-            )
-            intent = "intake_prescription"
+            prompt_context = {
+                "user_message": safe_text,
+                "intent": "pushback" if newly_blocked else ("clarification" if is_clarification else "intake"),
+                "leading_hypothesis": HYPOTHESIS_LABELS[lead_hyp],
+                "confidence_pct": round(lead_prob, 1),
+                "entropy_bits": entropy_now,
+                "prescribed_intervention": selection["title"],
+                "eig_bits": selection["eig_bits"],
+                "instructions": selection["instructions"],
+                "blocked_arms": self.blocked_arms,
+            }
+            try:
+                response = self.client.responses.create(
+                    model=self.model,
+                    input=json.dumps(prompt_context),
+                    instructions=system_instructions,
+                    previous_response_id=self.previous_response_id,
+                )
+                self.previous_response_id = response.id
+                reply = response.output_text.strip()
+            except Exception:
+                reply = ""
 
-        self.memory.append({"role": "agent", "text": reply, "timestamp": datetime.now(timezone.utc).isoformat(), "intent": intent})
+        # Deterministic clinical fallback if LLM is offline or unset
+        if not reply:
+            if newly_blocked:
+                b_names = ", ".join(MICRO_INTERVENTIONS[a]["title"] for a in newly_blocked if a in MICRO_INTERVENTIONS)
+                reply = (
+                    f"Constraint registered — excluded {b_names}. Re-querying the Multi-Armed Bandit ({selection['method'].upper()}), "
+                    f"pivoting to {selection['title']} (Expected Info Gain: -{selection['eig_bits']:.3f} bits). {selection['instructions']}"
+                )
+            elif is_clarification:
+                reply = (
+                    f"Referencing multi-turn memory: {HYPOTHESIS_LABELS[lead_hyp]} currently holds {lead_prob:.1f}% posterior probability "
+                    f"(Shannon Entropy: {entropy_now:.3f} bits). {selection['title']} was selected because it maximizes expected "
+                    f"entropy reduction (-{selection['eig_bits']:.3f} bits) across HR Deviation, HR Recovery Trend, and Response Latency."
+                )
+            else:
+                reply = (
+                    f"Intake mapped (Subjective Stress {s_val:.1f}/10, Relaxation {r_val:.1f}/10, HR Deviation {hr_deviation_bpm:+.1f} BPM): "
+                    f"{HYPOTHESIS_LABELS[lead_hyp]} leads at {lead_prob:.1f}% (Entropy: {entropy_now:.3f} bits). "
+                    f"Prescribing {selection['title']} (EIG: -{selection['eig_bits']:.3f} bits). {selection['instructions']}"
+                )
+
+        self.memory.append({"role": "agent", "text": reply, "timestamp": datetime.now(timezone.utc).isoformat()})
         return {
             "reply": reply,
-            "intent": intent,
             "subjective_stress_rating": s_val,
             "subjective_relaxation_rating": r_val,
             "priors": dict(engine.beliefs),
             "prescribed_intervention": selection,
             "blocked_arms": list(self.blocked_arms),
             "memory_turns": len(self.memory),
+            "engine": "openai_gpt6_luna" if self.is_llm_active else "deterministic_clinical_fallback",
         }
 
     def summarize_loop_update(
@@ -151,7 +235,6 @@ class ConversationalAgent:
         bandit_method: str = "thompson",
     ) -> Dict[str, Any]:
         p14 = update_result["parameters_14"]
-        top_hyp = update_result["top_hypothesis"]
         top_label = update_result["top_hypothesis_label"]
         top_prob = update_result["top_probability"] * 100.0
         converged = update_result["converged"]
@@ -177,4 +260,10 @@ class ConversationalAgent:
             )
 
         self.memory.append({"role": "agent", "text": reply, "timestamp": datetime.now(timezone.utc).isoformat()})
-        return {"reply": reply, "converged": converged, "top_hypothesis": top_hyp, "top_probability": update_result["top_probability"], "next_prescription": next_rx}
+        return {
+            "reply": reply,
+            "converged": converged,
+            "top_hypothesis": update_result["top_hypothesis"],
+            "top_probability": update_result["top_probability"],
+            "next_prescription": next_rx,
+        }

@@ -1,14 +1,22 @@
 ﻿"""
-bayes_engine.py — 14-Parameter Multivariate Gaussian Bayesian Belief Updater,
-Thompson Sampling / UCB1 Multi-Armed Bandit, and Calibration Metrics Tracker.
+bayes_engine.py
+Multivariate Gaussian Discrete Bayesian Belief Updater +
+Thompson Sampling / UCB1 Multi-Armed Bandit Selector + Calibration Evaluator.
 """
 from __future__ import annotations
-import csv, math, os, threading, time
+
+import csv
+import math
+import os
+import threading
+import time
 from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, List, Optional, Tuple
+
 import numpy as np
 from scipy.stats import multivariate_normal
-from extractor import PARAMETER_14_KEYS, sanitize_csv_cell
+
+from extractor import LOCKED_14_PARAMETER_KEYS, sanitize_csv_cell
 
 try:
     from sklearn.metrics import brier_score_loss, log_loss  # type: ignore
@@ -36,25 +44,25 @@ MICRO_INTERVENTIONS: Dict[str, Dict[str, str]] = {
     "paced_breathing_478_60s": {
         "id": "paced_breathing_478_60s",
         "title": "Paced Breathing 4-7-8 (60s)",
-        "instructions": "Inhale 4s through nose · Hold 7s · Exhale 8s slowly to decelerate sympathetic drive.",
+        "instructions": "Inhale 4s through nose · Hold 7s · Exhale 8s slowly to trigger vagal braking.",
         "target_hypothesis": H1_ACUTE_SYMPATHETIC_STRESS,
     },
     "box_breathing_4444_60s": {
         "id": "box_breathing_4444_60s",
         "title": "Box Breathing 4-4-4-4 (60s)",
-        "instructions": "Inhale 4s · Hold 4s · Exhale 4s · Hold 4s to stabilize heart rate volatility.",
+        "instructions": "Inhale 4s · Hold 4s · Exhale 4s · Hold 4s to stabilize volatility.",
         "target_hypothesis": H1_ACUTE_SYMPATHETIC_STRESS,
     },
     "visual_decompression_60s": {
         "id": "visual_decompression_60s",
         "title": "Visual Decompression (60s)",
-        "instructions": "Close eyes completely, relax facial and extraocular tension, zero screen stimulus.",
+        "instructions": "Close eyes completely, relax jaw/orbital tension, zero screen stimulus.",
         "target_hypothesis": H2_AUTONOMIC_FATIGUE_DEPLETION,
     },
     "guided_muscular_rest_60s": {
         "id": "guided_muscular_rest_60s",
         "title": "Guided Muscular Rest (60s)",
-        "instructions": "Release shoulder/jaw tension and perform slow seated somatic decompression.",
+        "instructions": "Progressive somatic tension release across shoulders, neck, and thorax.",
         "target_hypothesis": H2_AUTONOMIC_FATIGUE_DEPLETION,
     },
 }
@@ -63,11 +71,8 @@ DEFAULT_CONVERGENCE_LOG_PATH = os.path.join("logs", "convergence_log.csv")
 CONVERGENCE_THRESHOLD = 0.85
 _LOG_LOCK = threading.Lock()
 
+
 def _build_5d_cov(stds: Tuple[float, float, float, float, float]) -> np.ndarray:
-    """
-    5D covariance matrix over:
-    [hr_deviation_bpm, hr_recovery_trend_bpm_min, response_magnitude_bpm, response_latency_sec, stress_relax_gap]
-    """
     corr = np.array([
         [ 1.00,  0.25,  0.30,  0.20,  0.40],
         [ 0.25,  1.00, -0.45,  0.35,  0.25],
@@ -79,8 +84,8 @@ def _build_5d_cov(stds: Tuple[float, float, float, float, float]) -> np.ndarray:
     cov = d @ corr @ d
     return 0.5 * (cov + cov.T) + np.eye(5, dtype=float) * 1e-4
 
-# Multivariate Gaussian Likelihoods conditioned on (arm_id, hypothesis) over the 14 parameters:
-# Feature vector x = [hr_deviation_bpm, hr_recovery_trend_bpm_min, response_magnitude_bpm, response_latency_sec, stress_minus_relax]
+
+# Likelihood vector x = [hr_deviation_bpm, hr_recovery_trend_bpm_min, response_magnitude_bpm, response_latency_sec, stress - relax]
 LIKELIHOOD_MODELS_5D: Dict[str, Dict[str, Dict[str, np.ndarray]]] = {
     "paced_breathing_478_60s": {
         H1_ACUTE_SYMPATHETIC_STRESS: {
@@ -140,10 +145,8 @@ LIKELIHOOD_MODELS_5D: Dict[str, Dict[str, Dict[str, np.ndarray]]] = {
     },
 }
 
+
 class BayesianBiometricEngine:
-    """
-    14-Parameter Discrete Bayesian Belief Engine + Thompson Sampling & UCB1 Bandit.
-    """
     def __init__(
         self,
         log_path: str = DEFAULT_CONVERGENCE_LOG_PATH,
@@ -168,6 +171,10 @@ class BayesianBiometricEngine:
         self.last_selected_arm: str = "paced_breathing_478_60s"
         self.brier_history: List[float] = []
         self.logloss_history: List[float] = []
+
+    @property
+    def posteriors(self) -> Dict[str, float]:
+        return dict(self.beliefs)
 
     @staticmethod
     def normalize_probs(probs: Dict[str, float], floor: float = 1e-4) -> Dict[str, float]:
@@ -194,10 +201,8 @@ class BayesianBiometricEngine:
         hr_deviation_bpm: float = 0.0,
         hr_stability_pct: float = 92.0,
     ) -> Dict[str, float]:
-        """Map (9) Subjective Stress, (10) Subjective Relaxation, (3) HR Deviation, (5) HR Stability to priors."""
         s = float(np.clip(subjective_stress_rating, 1.0, 10.0))
         r = float(np.clip(subjective_relaxation_rating, 1.0, 10.0))
-
         w_stress = max(0.15 + 0.12 * (s - 4.0) + 0.04 * max(hr_deviation_bpm, 0.0), 0.05)
         w_fatigue = max(0.15 + 0.08 * (10.0 - r) + 0.03 * max(94.0 - hr_stability_pct, 0.0), 0.05)
         w_base = max(0.15 + 0.11 * (r - s + 3.0) - 0.03 * abs(hr_deviation_bpm), 0.04)
@@ -210,40 +215,13 @@ class BayesianBiometricEngine:
         self.initial_entropy = self.shannon_entropy(self.beliefs)
         return dict(self.beliefs)
 
+    def set_priors(self, priors: Dict[str, float]) -> Dict[str, float]:
+        self.beliefs = self.normalize_probs(priors, floor=0.02)
+        return dict(self.beliefs)
+
     @property
     def is_converged(self) -> bool:
         return max(self.beliefs.values()) >= self.convergence_threshold
-
-    @staticmethod
-    def _obs_vector_from_14(params_14: Dict[str, Any]) -> np.ndarray:
-        dev = float(params_14.get("hr_deviation_bpm", 2.0))
-        rec = float(params_14.get("hr_recovery_trend_bpm_min", -5.0))
-        mag = float(params_14.get("response_magnitude_bpm", 6.0))
-        lat = float(params_14.get("response_latency_sec", 15.0))
-        gap = float(params_14.get("subjective_stress_rating", 4.0)) - float(params_14.get("subjective_relaxation_rating", 7.0))
-        return np.array([dev, rec, mag, lat, gap], dtype=float)
-
-    def _compute_posterior_batch(
-        self,
-        prior_vec: np.ndarray,
-        arm_id: str,
-        x_batch: np.ndarray,
-        confidence_weight: float = 1.0,
-    ) -> np.ndarray:
-        x_2d = np.atleast_2d(np.asarray(x_batch, dtype=float))
-        log_priors = np.log(np.clip(prior_vec, 1e-12, 1.0))
-        log_joints = np.zeros((len(x_2d), len(HYPOTHESIS_IDS)), dtype=float)
-        models = LIKELIHOOD_MODELS_5D[arm_id]
-        w = float(np.clip(confidence_weight, 0.15, 1.5))
-
-        for idx, hyp in enumerate(HYPOTHESIS_IDS):
-            log_lik = multivariate_normal.logpdf(x_2d, mean=models[hyp]["mu"], cov=models[hyp]["cov"], allow_singular=True)
-            log_joints[:, idx] = log_priors[idx] + w * np.atleast_1d(log_lik)
-
-        max_lj = np.max(log_joints, axis=1, keepdims=True)
-        unnorm = np.exp(np.clip(log_joints - max_lj, -500.0, 0.0))
-        denom = np.sum(unnorm, axis=1, keepdims=True)
-        return unnorm / np.where(denom <= 0.0, 1.0, denom)
 
     def expected_information_gain(self, arm_id: str, n_samples: int = 100) -> float:
         arm = arm_id if arm_id in LIKELIHOOD_MODELS_5D else "paced_breathing_478_60s"
@@ -252,15 +230,27 @@ class BayesianBiometricEngine:
         prior_vec = np.array([self.beliefs[h] for h in HYPOTHESIS_IDS], dtype=float)
         prior_vec = prior_vec / np.sum(prior_vec)
 
-        rng_eig = np.random.default_rng(101)
-        counts = rng_eig.multinomial(int(np.clip(n_samples, 30, 400)), prior_vec)
+        rng = np.random.default_rng(101)
+        counts = rng.multinomial(int(np.clip(n_samples, 30, 400)), prior_vec)
         draws = [
-            np.atleast_2d(rng_eig.multivariate_normal(mean=models[hyp]["mu"], cov=models[hyp]["cov"], size=int(counts[idx])))
+            np.atleast_2d(rng.multivariate_normal(mean=models[hyp]["mu"], cov=models[hyp]["cov"], size=int(counts[idx])))
             for idx, hyp in enumerate(HYPOTHESIS_IDS) if int(counts[idx]) > 0
         ]
         if not draws:
             return 0.18
-        post_batch = self._compute_posterior_batch(prior_vec, arm, np.vstack(draws), confidence_weight=0.95)
+
+        x_2d = np.vstack(draws)
+        log_priors = np.log(np.clip(prior_vec, 1e-12, 1.0))
+        log_joints = np.zeros((len(x_2d), len(HYPOTHESIS_IDS)), dtype=float)
+
+        for idx, hyp in enumerate(HYPOTHESIS_IDS):
+            log_lik = multivariate_normal.logpdf(x_2d, mean=models[hyp]["mu"], cov=models[hyp]["cov"], allow_singular=True)
+            log_joints[:, idx] = log_priors[idx] + 0.95 * np.atleast_1d(log_lik)
+
+        max_lj = np.max(log_joints, axis=1, keepdims=True)
+        unnorm = np.exp(np.clip(log_joints - max_lj, -500.0, 0.0))
+        post_batch = unnorm / np.sum(unnorm, axis=1, keepdims=True)
+
         clipped = np.clip(post_batch, 1e-12, 1.0)
         exp_post_h = float(np.mean(-np.sum(clipped * np.log2(clipped), axis=1)))
         return round(float(max(current_h - exp_post_h, 0.02)), 4)
@@ -270,7 +260,6 @@ class BayesianBiometricEngine:
         method: str = "thompson",
         blocked_arms: Optional[Iterable[str]] = None,
     ) -> Dict[str, Any]:
-        """Select optimal micro-intervention via Thompson Sampling or UCB1."""
         blocked_set = {a for a in (blocked_arms or []) if a in MICRO_INTERVENTIONS}
         available = [a for a in MICRO_INTERVENTIONS if a not in blocked_set] or list(MICRO_INTERVENTIONS.keys())
         method_clean = (method or "thompson").strip().lower()
@@ -334,12 +323,6 @@ class BayesianBiometricEngine:
         params_14: Dict[str, Any],
         intervention_id: str = "paced_breathing_478_60s",
     ) -> Dict[str, Any]:
-        """
-        Update discrete Bayesian beliefs from the 14 parameters, weighted by:
-        (7) Signal Quality / Confidence, (8) Baseline Quality, and (11) Intervention Adherence.
-        Updates Bandit arm rewards from (12) Response Magnitude, (13) Response Latency,
-        (11) Intervention Adherence, and (14) Perceived Intervention Effectiveness.
-        """
         t0 = time.perf_counter()
         arm = intervention_id if intervention_id in LIKELIHOOD_MODELS_5D else "paced_breathing_478_60s"
         self.iteration += 1
@@ -347,24 +330,37 @@ class BayesianBiometricEngine:
         prior_snapshot = dict(self.beliefs)
         entropy_pre = self.shannon_entropy(prior_snapshot)
 
-        # Quality & Adherence precision weight
+        # Confidence weighting from Params 7, 8, 11
         sqi_w = float(params_14.get("signal_quality_pct", 95.0)) / 100.0
         base_w = float(params_14.get("baseline_quality_pct", 92.0)) / 100.0
         adh_w = float(params_14.get("intervention_adherence_pct", 96.0)) / 100.0
-        confidence_weight = float(np.clip(sqi_w * base_w * adh_w * 1.15, 0.25, 1.35))
+        conf_w = float(np.clip(sqi_w * base_w * adh_w * 1.15, 0.25, 1.35))
 
-        obs_5d = self._obs_vector_from_14(params_14)
-        prior_vec = np.array([prior_snapshot[h] for h in HYPOTHESIS_IDS], dtype=float)
-        post_vec = self._compute_posterior_batch(prior_vec, arm, obs_5d.reshape(1, 5), confidence_weight=confidence_weight)[0]
+        dev = float(params_14.get("hr_deviation_bpm", 2.0))
+        rec = float(params_14.get("hr_recovery_trend_bpm_min", -5.0))
+        mag = float(params_14.get("response_magnitude_bpm", 6.0))
+        lat = float(params_14.get("response_latency_sec", 15.0))
+        gap = float(params_14.get("subjective_stress_rating", 4.0)) - float(params_14.get("subjective_relaxation_rating", 7.0))
+        obs_5d = np.array([dev, rec, mag, lat, gap], dtype=float)
 
-        self.beliefs = self.normalize_probs({h: float(post_vec[i]) for i, h in enumerate(HYPOTHESIS_IDS)}, floor=1e-4)
+        log_priors = np.log(np.clip(np.array([prior_snapshot[h] for h in HYPOTHESIS_IDS]), 1e-12, 1.0))
+        log_joints = np.zeros(len(HYPOTHESIS_IDS), dtype=float)
+        models = LIKELIHOOD_MODELS_5D[arm]
+
+        for idx, hyp in enumerate(HYPOTHESIS_IDS):
+            log_lik = multivariate_normal.logpdf(obs_5d.reshape(1, 5), mean=models[hyp]["mu"], cov=models[hyp]["cov"], allow_singular=True)
+            log_joints[idx] = log_priors[idx] + conf_w * float(log_lik)
+
+        max_lj = float(np.max(log_joints))
+        unnorm = np.exp(np.clip(log_joints - max_lj, -500.0, 0.0))
+        self.beliefs = self.normalize_probs({h: float(unnorm[i]) for i, h in enumerate(HYPOTHESIS_IDS)}, floor=1e-4)
+
         entropy_post = self.shannon_entropy(self.beliefs)
         entropy_reduction = round(max(entropy_pre - entropy_post, 0.0), 4)
         self.cumulative_entropy_reduction = round(max(self.initial_entropy - entropy_post, 0.0), 4)
 
-        # Multi-Armed Bandit reward from Parameters 11, 12, 13, 14
-        mag_norm = float(np.clip(float(params_14.get("response_magnitude_bpm", 6.0)) / 10.0, 0.0, 1.0))
-        lat_norm = float(np.clip(1.0 - (float(params_14.get("response_latency_sec", 15.0)) / 60.0), 0.0, 1.0))
+        mag_norm = float(np.clip(mag / 10.0, 0.0, 1.0))
+        lat_norm = float(np.clip(1.0 - (lat / 60.0), 0.0, 1.0))
         eff_norm = float(np.clip(float(params_14.get("perceived_effectiveness_rating", 8.0)) / 10.0, 0.0, 1.0))
         reward = float(np.clip((0.35 * mag_norm + 0.25 * lat_norm + 0.25 * eff_norm + 0.15 * adh_w), 0.05, 0.98))
 
@@ -378,7 +374,6 @@ class BayesianBiometricEngine:
         top_prob = float(self.beliefs[top_hyp])
         converged = top_prob >= self.convergence_threshold
 
-        # Calibration metrics (Brier score & Log-loss against MAP target)
         y_true = np.array([1.0 if h == top_hyp else 0.0 for h in HYPOTHESIS_IDS], dtype=float)
         y_prob = np.clip(np.array([self.beliefs[h] for h in HYPOTHESIS_IDS], dtype=float), 1e-6, 1.0 - 1e-6)
         brier = float(np.mean((y_prob - y_true) ** 2))
@@ -395,7 +390,7 @@ class BayesianBiometricEngine:
             "entropy_post": entropy_post,
             "entropy_reduction_bits": entropy_reduction,
             "cumulative_entropy_reduction_bits": self.cumulative_entropy_reduction,
-            "confidence_weight": round(confidence_weight, 3),
+            "confidence_weight": round(conf_w, 3),
             "bandit_reward": round(reward, 4),
             "brier_score": round(brier, 4),
             "log_loss": round(ll, 4),
@@ -403,7 +398,7 @@ class BayesianBiometricEngine:
             "top_hypothesis_label": HYPOTHESIS_LABELS[top_hyp],
             "top_probability": round(top_prob, 4),
             "converged": converged,
-            "parameters_14": {k: params_14[k] for k in PARAMETER_14_KEYS if k in params_14},
+            "parameters_14": {k: params_14.get(k, 0.0) for k in LOCKED_14_PARAMETER_KEYS},
             "processing_latency_ms": round((time.perf_counter() - t0) * 1000.0, 3),
         }
         self._append_convergence_log(result)
@@ -420,7 +415,7 @@ class BayesianBiometricEngine:
             "logged_at_utc": sanitize_csv_cell(datetime.now(timezone.utc).isoformat()),
             "iteration": int(result["iteration"]),
             "intervention_id": sanitize_csv_cell(result["intervention_id"]),
-            **{k: p14.get(k, 0.0) for k in PARAMETER_14_KEYS},
+            **{k: p14.get(k, 0.0) for k in LOCKED_14_PARAMETER_KEYS},
             "posterior_H1_STRESS": round(result["posteriors"][H1_ACUTE_SYMPATHETIC_STRESS], 5),
             "posterior_H2_FATIGUE": round(result["posteriors"][H2_AUTONOMIC_FATIGUE_DEPLETION], 5),
             "posterior_H3_BASELINE": round(result["posteriors"][H3_REGULATED_BASELINE], 5),
