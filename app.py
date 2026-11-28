@@ -335,7 +335,7 @@ def inject_unified_bricolage_css() -> None:
     }
 
     /* Segmented Pill Tab Bar (#EBEBE6 container; inactive #3F3F3C; active #111111 with #FFFFFF text) */
-    div[data-testid="stTabs"] [data-baseweb="tab-list"] {
+    [data-baseweb="tab-list"], div[role="tablist"] {
         background-color: var(--stone) !important;
         border: 1px solid var(--border) !important;
         border-radius: 9999px !important;
@@ -345,40 +345,38 @@ def inject_unified_bricolage_css() -> None:
         margin: 0 auto 16px auto !important;
     }
 
-    div[data-testid="stTabs"] [data-baseweb="tab-highlight"],
-    div[data-testid="stTabs"] [data-baseweb="tab-border"] {
+    [data-baseweb="tab-highlight"],
+    [data-baseweb="tab-border"] {
         display: none !important;
     }
 
-    div[data-testid="stTabs"] button[data-baseweb="tab"] {
+    button[data-baseweb="tab"], button[role="tab"] {
         background-color: transparent !important;
         border: none !important;
         border-radius: 9999px !important;
         padding: 8px 22px !important;
         height: 38px !important;
-        color: var(--ink-sec) !important;
-        font-size: 13.5px !important;
+        color: #111111 !important; opacity: 1 !important; font-size: 13.5px !important;
         font-weight: 700 !important;
     }
 
-    div[data-testid="stTabs"] button[data-baseweb="tab"] p,
-    div[data-testid="stTabs"] button[data-baseweb="tab"] span,
-    div[data-testid="stTabs"] button[data-baseweb="tab"] div {
-        color: var(--ink-sec) !important;
-        font-size: 13.5px !important;
+    button[data-baseweb="tab"], button[role="tab"] p,
+    button[data-baseweb="tab"], button[role="tab"] span,
+    button[data-baseweb="tab"], button[role="tab"] div {
+        color: #111111 !important; opacity: 1 !important; font-size: 13.5px !important;
         font-weight: 700 !important;
         border: none !important;
         background: transparent !important;
     }
 
-    div[data-testid="stTabs"] button[data-baseweb="tab"][aria-selected="true"] {
+    button[data-baseweb="tab"], button[role="tab"][aria-selected="true"] {
         background-color: var(--ink) !important;
         color: #FFFFFF !important;
     }
 
-    div[data-testid="stTabs"] button[data-baseweb="tab"][aria-selected="true"] p,
-    div[data-testid="stTabs"] button[data-baseweb="tab"][aria-selected="true"] span,
-    div[data-testid="stTabs"] button[data-baseweb="tab"][aria-selected="true"] div {
+    button[data-baseweb="tab"], button[role="tab"][aria-selected="true"] p,
+    button[data-baseweb="tab"], button[role="tab"][aria-selected="true"] span,
+    button[data-baseweb="tab"], button[role="tab"][aria-selected="true"] div {
         color: #FFFFFF !important;
         border: none !important;
         background: transparent !important;
@@ -1892,3 +1890,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
