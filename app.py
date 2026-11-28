@@ -1298,3 +1298,208 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
+def main() -> None:
+    inject_light_css()
+    init_state()
+    engine: BayesianBiometricEngine = st.session_state.engine
+    agent: ConversationalAgent = st.session_state.agent
+    cohorts: Dict[str, Dict[str, Any]] = st.session_state.cohorts
+    cohort = cohorts.get(st.session_state.cohort_id, cohorts["south_indian_overall"])
+    pre = st.session_state.pre_features
+    live = st.session_state.live_features
+    deltas = compute_session_deltas(pre, live, cohort_id=st.session_state.cohort_id)
+    bandit_sel = engine.select_intervention(method=st.session_state.bandit_method, blocked_arms=agent.blocked_arms)
+
+    p_over = round(engine.beliefs[H1_COGNITIVE_OVERLOAD] * 100.0, 1)
+    p_fat = round(engine.beliefs[H2_AUTONOMIC_FATIGUE] * 100.0, 1)
+    p_opt = round(engine.beliefs[H3_OPTIMAL_BASELINE] * 100.0, 1)
+    diag_conf = max(p_over, p_fat, p_opt)
+    entropy_now = engine.shannon_entropy(engine.beliefs)
+    loop_count = len(st.session_state.loop_ledger) - 1
+
+    h_left, h_right = st.columns([9.8, 2.2], gap="small")
+    with h_left:
+        render_html(f"""
+        <div class="top-bar">
+            <div><span class="brand-title">AuraLoop</span><span class="brand-sub">Autonomous Closed-Loop Conversational AI &amp; Bayesian Biometric Engine</span></div>
+            <div style="display:flex; gap:8px; align-items:center;">
+                <span class="pill-black">LOOP {loop_count:02d}/02 · CONFIDENCE {diag_conf:.1f}%</span>
+                <span class="pill-stone"><span class="red-dot"></span>LIVE · mCUBE-BAND · SQI {live["sqi_pct"]:.0f}%</span>
+            </div>
+        </div>
+        """)
+    with h_right:
+        csv_bytes = pd.DataFrame(st.session_state.loop_ledger).to_csv(index=False).encode("utf-8")
+        st.download_button(label="Export convergence_log.csv", data=csv_bytes, file_name="convergence_log.csv", mime="text/csv", use_container_width=True)
+
+    t1, t2, t3, t4 = st.columns(4, gap="small")
+    cur_tab = st.session_state.active_tab
+    with t1:
+        if st.button("Tab 01 · Closed-Loop Session", type="primary" if cur_tab == "01" else "secondary", use_container_width=True):
+            st.session_state.active_tab = "01"; st.rerun()
+    with t2:
+        if st.button("Tab 02 · Bayesian & Bandit Engine", type="primary" if cur_tab == "02" else "secondary", use_container_width=True):
+            st.session_state.active_tab = "02"; st.rerun()
+    with t3:
+        if st.button("Tab 03 · Clinical & Indian Calibration", type="primary" if cur_tab == "03" else "secondary", use_container_width=True):
+            st.session_state.active_tab = "03"; st.rerun()
+    with t4:
+        if st.button("Tab 04 · Bridge Diagnostics", type="primary" if cur_tab == "04" else "secondary", use_container_width=True):
+            st.session_state.active_tab = "04"; st.rerun()
+
+    if cur_tab == "01":
+        col_chat, col_bento = st.columns([4.8, 7.2], gap="medium")
+        with col_chat:
+            with st.container(border=True):
+                turns_html = "".join(f'<div class="{"chat-turn-user" if m["role"] == "user" else "chat-turn-agent"}"><span class="turn-meta">{m["tag"]}</span>{m["text"]}</div>' for m in st.session_state.chat_log[-4:])
+                render_html(f'<div class="sec-head"><span class="sec-title">Conversational Intake &amp; Multi-Turn Agent</span><span class="sec-tag">Deque Memory (20 Turns)</span></div><div>{turns_html}</div>')
+                with st.form("intake_form", clear_on_submit=True):
+                    f_in, f_btn = st.columns([8.2, 3.8], gap="small")
+                    with f_in:
+                        user_msg = st.text_input("Subjective Intake", placeholder="Describe state or pushback (e.g., can't do breathing)...", label_visibility="collapsed")
+                    with f_btn:
+                        sent = st.form_submit_button("Send", use_container_width=True)
+                    if sent and user_msg.strip():
+                        st.session_state.chat_log.append({"role": "user", "tag": "USER · LIVE TURN", "text": user_msg.strip()})
+                        resp = agent.handle_turn(user_msg.strip(), engine, bandit_method=st.session_state.bandit_method)
+                        st.session_state.chat_log.append({"role": "agent", "tag": f"AGENT · {resp['intent'].upper()}", "text": resp["reply"]})
+                        st.rerun()
+                render_html(f"""
+                <div class="rx-card">
+                    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px;">
+                        <span class="tag-red">RECOMMENDED ACTION</span>
+                        <span class="sec-tag">EIG -{bandit_sel["eig_bits"]:.3f} bits · Score {bandit_sel["thompson_sample"]:.3f}</span>
+                    </div>
+                    <div style="font-size:16px; font-weight:800; color:#111111;">{bandit_sel["title"]}</div>
+                    <div style="font-size:12.5px; color:#3F3F3C; margin-top:2px;">{bandit_sel["instructions"]}</div>
+                </div>
+                """)
+                timer_slot = st.empty()
+                b1, b2 = st.columns(2, gap="small")
+                with b1:
+                    if st.button("Start 60s Session", type="primary", use_container_width=True):
+                        with timer_slot.container():
+                            pbar, st_txt = st.progress(0), st.empty()
+                            for s in range(1, 7):
+                                st_txt.caption(f"Paced Intervention Active: {s * 10}s / 60s elapsed..."); pbar.progress(s / 6.0); time.sleep(0.18)
+                            st_txt.caption("60s Session Complete. Click 'Complete & Re-Evaluate'.")
+                with b2:
+                    if st.button("Complete & Re-Evaluate", type="secondary", use_container_width=True):
+                        trigger_real_closed_loop_update(); st.rerun()
+
+        with col_bento:
+            k1, k2, k3, k4, k5 = st.columns(5, gap="small")
+            with k1: render_html(f'<div class="bento-card"><div class="kpi-lbl">Heart Rate</div><div class="kpi-num">{live["hr_bpm"]:.1f}<span class="kpi-unit">BPM</span></div><span class="tag-sage">{deltas["delta_hr"]:+.1f} BPM</span><div class="kpi-meta"><span>Pre: {pre["hr_bpm"]:.1f}</span><span>Norm: {cohort["mean_hr_bpm"]:.1f}</span></div></div>')
+            with k2: render_html(f'<div class="bento-card"><div class="kpi-lbl">Beat Interval (RR)</div><div class="kpi-num">{live["mean_rr_ms"]:.0f}<span class="kpi-unit">ms</span></div><span class="tag-sage">{deltas["delta_ibi"]:+.0f} ms</span><div class="kpi-meta"><span>Pre: {pre["mean_rr_ms"]:.0f}</span><span>Norm: {cohort["mean_ibi_ms"]:.0f}</span></div></div>')
+            with k3: render_html(f'<div class="bento-card"><div class="kpi-lbl">Recovery HRV (RMSSD)</div><div class="kpi-num">{live["rmssd_ms"]:.1f}<span class="kpi-unit">ms</span></div><span class="tag-sage">{deltas["delta_rmssd"]:+.1f} ms</span><div class="kpi-meta"><span>Pre: {pre["rmssd_ms"]:.1f}</span><span>Norm: {cohort["rmssd_ms"]:.1f}</span></div></div>')
+            with k4: render_html(f'<div class="bento-card"><div class="kpi-lbl">Blood Oxygen (SpO2)</div><div class="kpi-num">{live["spo2_pct"]}<span class="kpi-unit">%</span></div><span class="tag-sage">Normal &ge;95%</span><div class="kpi-meta"><span>50-100%</span><span>Pleth OK</span></div></div>')
+            with k5: render_html(f'<div class="bento-card"><div class="kpi-lbl">Signal Quality (SQI)</div><div class="kpi-num">{live["sqi_pct"]:.1f}<span class="kpi-unit">%</span></div><span class="tag-sage">Malik Filter</span><div class="kpi-meta"><span>Rej: {live["rejected_beats"]}</span><span>20% Cutoff</span></div></div>')
+
+            with st.container(border=True):
+                render_html(f'<div class="sec-head"><span class="sec-title">Real-Time Beat Interval (RR) &amp; Heart Rate Stream</span><span class="sec-tag">Indian Norm Band: {cohort["cohort_id"]}</span></div>')
+                st.plotly_chart(build_rr_hr_chart(live["clean_rr_ms"], cohort), use_container_width=True, theme=None, key="t1_rr", config={"displayModeBar": False})
+
+            render_html(f"""
+            <div class="bento-card" style="display:flex; justify-content:space-between; align-items:center;">
+                <div style="font-size:12.5px; font-weight:700; color:#111111;">
+                    SESSION SHIFT (PRE VS. POST): &nbsp; ΔHR: <strong>{deltas["delta_hr"]:+.1f} BPM</strong> &nbsp;|&nbsp;
+                    ΔRMSSD: <strong style="color:#0F766E;">{deltas["delta_rmssd"]:+.1f} ms</strong> &nbsp;|&nbsp;
+                    ΔBaevsky SI: <strong style="color:#0F766E;">{deltas["delta_si"]:+.1f}</strong> &nbsp;|&nbsp;
+                    Δ(SD1/SD2): <strong style="color:#0F766E;">{deltas["delta_sd1_sd2"]:+.3f}</strong> &nbsp;|&nbsp;
+                    ΔLF/HF: <strong style="color:#0F766E;">{deltas["delta_lf_hf"]:+.2f}</strong>
+                </div>
+                <span class="pill-black">DIAGNOSIS CONFIDENCE: {diag_conf:.1f}%</span>
+            </div>
+            """)
+
+    elif cur_tab == "02":
+        c_left, c_right = st.columns(2, gap="medium")
+        with c_left:
+            render_html(f"""
+            <div class="bento-card">
+                <div class="sec-head"><span class="sec-title">Root-Cause Odds &amp; Diagnosis Confidence</span><span class="sec-tag">Confidence: {diag_conf:.1f}% (Target &ge; 85%)</span></div>
+                <div class="bar-group"><div class="bar-head"><span>H1 · Cognitive Overload (Sympathetic Tension)</span><span style="color:#D71921;">{p_over:.1f}%</span></div><div class="bar-track"><div style="width:{p_over:.1f}%; height:100%; background:#D71921;"></div></div></div>
+                <div class="bar-group"><div class="bar-head"><span>H2 · Autonomic Fatigue (Parasympathetic Depletion)</span><span>{p_fat:.1f}%</span></div><div class="bar-track"><div style="width:{p_fat:.1f}%; height:100%; background:#111111;"></div></div></div>
+                <div class="bar-group"><div class="bar-head"><span>H3 · Optimal Baseline (Homeostatic Balance)</span><span style="color:#0F766E;">{p_opt:.1f}%</span></div><div class="bar-track"><div style="width:{p_opt:.1f}%; height:100%; background:#0F766E;"></div></div></div>
+                <div class="kpi-meta"><span>Uncertainty (Shannon Entropy): {entropy_now:.3f} bits</span><span>Expected Info Gain (ΔH): -{bandit_sel["eig_bits"]:.3f} bits</span></div>
+            </div>
+            """)
+        with c_right:
+            rows_html = "".join(
+                f"<tr {'style=\"background-color:#EBEBE6;\"' if r['selected'] else ''}><td>{r['title']}</td><td>-{r['eig_bits']:.3f} bits</td><td>{r['thompson_sample']:.3f}</td><td>{r['ucb1_score']:.3f}</td><td>{'BLOCKED' if r['blocked'] else ('SELECTED' if r['selected'] else 'CANDIDATE')}</td></tr>"
+                for r in bandit_sel["rankings"]
+            )
+            render_html(f'<div class="bento-card"><div class="sec-head"><span class="sec-title">Recommended Action Score (Multi-Armed Bandit)</span><span class="sec-tag">Thompson &amp; UCB1</span></div><div class="tbl-wrap"><table class="ui-table"><thead><tr><th>Micro-Intervention Arm</th><th>Info Gain (EIG)</th><th>Thompson</th><th>UCB1</th><th>Status</th></tr></thead><tbody>{rows_html}</tbody></table></div></div>')
+
+        with st.container(border=True):
+            render_html('<div class="sec-head"><span class="sec-title">Multi-Loop Convergence Trajectory &amp; Convergence Log</span><span class="sec-tag">logs/convergence_log.csv</span></div>')
+            b_plot, b_tbl = st.columns([5.3, 6.7], gap="medium")
+            with b_plot:
+                st.plotly_chart(build_convergence_chart(st.session_state.loop_ledger), use_container_width=True, theme=None, key="t2_conv", config={"displayModeBar": False})
+            with b_tbl:
+                l_rows = "".join(f"<tr><td>{r['loop_stage']}</td><td>{r['protocol']}</td><td>{r['p_overload']:.1f}%</td><td>{r['p_fatigue']:.1f}%</td><td>{r['rmssd_ms']:.1f} ms</td><td>{r['baevsky_si']:.1f}</td><td>{r['entropy_bits']:.3f}</td><td style='color:#0F766E;font-weight:800;'>{r['status']}</td></tr>" for r in st.session_state.loop_ledger)
+                render_html(f'<div class="tbl-wrap"><table class="ui-table"><thead><tr><th>Loop Stage</th><th>Protocol</th><th>P(Overload)</th><th>P(Fatigue)</th><th>RMSSD</th><th>Baevsky SI</th><th>Entropy</th><th>Status</th></tr></thead><tbody>{l_rows}</tbody></table></div>')
+
+    elif cur_tab == "03":
+        n1, n2, n3, n4 = st.columns(4, gap="small")
+        with n1: render_html(f'<div class="bento-card"><div class="kpi-lbl">HRV Shape (SD1 / SD2)</div><div class="kpi-num">{live["sd1_sd2_ratio"]:.3f}<span class="kpi-unit">Ratio</span></div><span class="tag-sage">SD1: {live["sd1_ms"]:.1f} · SD2: {live["sd2_ms"]:.1f} ms</span><div class="kpi-meta"><span>Poincaré Geometry</span><span>Δ: {deltas["delta_sd1_sd2"]:+.3f}</span></div></div>')
+        with n2: render_html(f'<div class="bento-card"><div class="kpi-lbl">Stress Index (Baevsky SI)</div><div class="kpi-num">{live["baevsky_si"]:.1f}<span class="kpi-unit">SI</span></div><span class="tag-sage">ΔSI: {deltas["delta_si"]:+.1f}</span><div class="kpi-meta"><span>AMo: {live["amo_pct"]:.0f}% · Mo: {live["mo_sec"]:.2f}s</span><span>MxDMn: {live["mxdmn_sec"]:.2f}s</span></div></div>')
+        with n3: render_html(f'<div class="bento-card"><div class="kpi-lbl">Overall HRV (SDNN) &amp; Calmness</div><div class="kpi-num">{live["sdnn_ms"]:.1f}<span class="kpi-unit">ms</span></div><span class="tag-sage">Calmness pNN50: {live["pnn50_pct"]:.1f}%</span><div class="kpi-meta"><span>Total Variability</span><span>Norm: {cohort["sdnn_ms"]:.1f}</span></div></div>')
+        with n4: render_html(f'<div class="bento-card"><div class="kpi-lbl">Breath Reactivity &amp; Sync (RSA)</div><div class="kpi-num">{live["breath_reactivity_hr_db"]:.1f}<span class="kpi-unit">BPM Δ</span></div><span class="tag-sage">RSA: {live["breath_sync_rsa_ms2"]:.1f} ms²</span><div class="kpi-meta"><span>Stress Balance LF/HF: {live["lf_hf_ratio"]:.2f}</span><span>0.08-0.15 Hz</span></div></div>')
+
+        with st.container(border=True):
+            cs1, cs2, cs3 = st.columns(3, gap="medium")
+            with cs1: ds_choice = st.selectbox("Indian Normative Reference Dataset", options=["South Indian Adult (PMC13318826)", "MGIMS Central India (PMC11163259)"], index=0 if "south" in st.session_state.cohort_id else 1)
+            with cs2: sex_choice = st.selectbox("Biological Sex", options=["All", "Male", "Female"], index=0)
+            with cs3: age_choice = st.selectbox("Age Stratum", options=["18-29", "30-59", "60+"], index=0)
+            new_cid = ("central_indian_female_non_athlete" if sex_choice == "Female" else "central_indian_male_non_athlete") if "MGIMS" in ds_choice else ("south_indian_overall" if sex_choice == "All" else ("south_indian_male" if sex_choice == "Male" else "south_indian_female"))
+            if new_cid != st.session_state.cohort_id and new_cid in cohorts:
+                st.session_state.cohort_id = new_cid; cohort = cohorts[new_cid]
+
+        p_left, p_right = st.columns(2, gap="medium")
+        with p_left:
+            with st.container(border=True): st.plotly_chart(build_poincare_chart(live["clean_rr_ms"], live["sd1_ms"], live["sd2_ms"]), use_container_width=True, theme=None, key="t3_poin", config={"displayModeBar": False})
+        with p_right:
+            with st.container(border=True): st.plotly_chart(build_indian_z_chart(live["rmssd_ms"], cohort), use_container_width=True, theme=None, key="t3_indz", config={"displayModeBar": False})
+
+        c_rows = "".join(
+            f"<tr {'style=\"background-color:#EBEBE6;\"' if cid == st.session_state.cohort_id else ''}><td>{cid}</td><td>{c_row['region']} · {c_row['sex']} ({age_choice})</td><td>{c_row['sample_size']}</td><td>{c_row['mean_hr_bpm']:.2f} ± {c_row.get('std_hr_bpm',12.46):.2f}</td><td>{c_row['rmssd_ms']:.2f} ± {c_row['std_rmssd_ms']:.2f} ms</td><td>{c_row['lf_hf_ratio']:.2f} ± {c_row['std_lf_hf']:.2f}</td><td style='color:#0F766E;font-weight:800;'>Indian Z: {(live['rmssd_ms']-c_row['rmssd_ms'])/max(c_row['std_rmssd_ms'],4.0):+.2f} SD (West Z: {(live['rmssd_ms']-54.5)/23.5:+.2f} SD)</td></tr>"
+            for cid, c_row in cohorts.items()
+        )
+        render_html(f'<div class="bento-card"><div class="sec-head"><span class="sec-title">Indian Baseline Fit (Z-Score Reference Ledger vs. Western Cutoffs)</span><span class="sec-tag">False-Positive Prevented: {"YES" if live["false_positive_stress_prevented"] else "CALIBRATED"}</span></div><div class="tbl-wrap"><table class="ui-table"><thead><tr><th>Cohort ID</th><th>Stratum</th><th>N</th><th>Resting HR</th><th>Recovery RMSSD</th><th>Stress Balance LF/HF</th><th>Indian Baseline Fit</th></tr></thead><tbody>{c_rows}</tbody></table></div></div>')
+
+    elif cur_tab == "04":
+        render_html(f'<div class="bento-card"><div class="sec-head"><span class="sec-title">4-Node Hardware &amp; FastAPI Ingestion Topology</span><span class="sec-tag">Latency: {live["processing_latency_ms"]:.2f} ms</span></div><div class="topo-row"><div class="topo-box"><div class="kpi-lbl">Node 01 · Wearable</div><div style="font-size:15px;font-weight:800;">mCube BLE Band</div><div style="font-size:11.5px;color:#0F766E;font-weight:700;">GATT 0x180D · Battery 94%</div></div><div class="topo-box"><div class="kpi-lbl">Node 02 · Mobile Gateway</div><div style="font-size:15px;font-weight:800;">AuraLoop Android Bridge</div><div style="font-size:11.5px;color:#0F766E;font-weight:700;">MSCallbacks · 1 Hz JSON</div></div><div class="topo-box"><div class="kpi-lbl">Node 03 · Ingestion Server</div><div style="font-size:15px;font-weight:800;">FastAPI :{st.session_state.fastapi_port}/ingest</div><div style="font-size:11.5px;color:#0F766E;font-weight:700;">O(1) Deque(300) · 200 OK</div></div><div class="topo-box"><div class="kpi-lbl">Node 04 · Inference</div><div style="font-size:15px;font-weight:800;">Bayesian Engine</div><div style="font-size:11.5px;color:#0F766E;font-weight:700;">4D Gaussian Log-Sum-Exp</div></div></div></div>')
+        d_left, d_right = st.columns([5, 7], gap="medium")
+        with d_left:
+            with st.container(border=True):
+                st.session_state.fastapi_host = st.text_input("FastAPI Host", value=st.session_state.fastapi_host)
+                st.session_state.fastapi_port = st.text_input("FastAPI Port", value=st.session_state.fastapi_port)
+                st.session_state.stream_protocol = st.selectbox("Protocol", options=["REST /ingest", "WebSocket /ws/telemetry", "LSL (pylsl)"], index=0)
+                st.session_state.bandit_method = st.selectbox("Bandit Selection Policy", options=["thompson", "ucb1"], index=0)
+                st.session_state.synthetic_stream = st.toggle("Synthetic Indian Cohort Stream", value=st.session_state.synthetic_stream)
+                if st.button("Refresh Live Stream Packet", type="primary", use_container_width=True):
+                    st.session_state.live_features = extract_streaming_features(rr_ms=synthesize_rr_stream(live["mean_rr_ms"], 25.0, 1, int(time.time() * 100) % 100000), spo2=98, cohort_id=st.session_state.cohort_id, cohorts=cohorts)
+                    st.rerun()
+        with d_right:
+            payload = {
+                "device_name": "mCube-Band-01A", "sampling_rate_hz": 1, "protocol": st.session_state.stream_protocol,
+                "rr_ms": live["clean_rr_ms"][-8:], "hr_bpm": live["hr_bpm"], "spo2": live["spo2_pct"],
+                "all_18_clinical_parameters": {
+                    "01_heart_rate_bpm": live["hr_bpm"], "02_beat_interval_rr_ms": live["mean_rr_ms"],
+                    "03_recovery_hrv_rmssd_ms": live["rmssd_ms"], "04_overall_hrv_sdnn_ms": live["sdnn_ms"],
+                    "05_calmness_score_pnn50_pct": live["pnn50_pct"], "06_blood_oxygen_spo2_pct": live["spo2_pct"],
+                    "07_signal_quality_sqi_pct": live["sqi_pct"], "08_stress_balance_lf_hf": live["lf_hf_ratio"],
+                    "09_hrv_shape_sd1_sd2": live["sd1_sd2_ratio"], "10_stress_index_baevsky_si": live["baevsky_si"],
+                    "11_breath_reactivity_hr_delta": live["breath_reactivity_hr_db"], "12_breath_sync_rsa_ms2": live["breath_sync_rsa_ms2"],
+                    "13_indian_baseline_fit_z_rmssd": live["indian_z_scores"]["z_rmssd"], "14_session_shift_delta_rmssd": deltas["delta_rmssd"],
+                    "15_root_cause_odds": {"overload": p_over, "fatigue": p_fat, "optimal": p_opt},
+                    "16_diagnosis_confidence_pct": diag_conf, "17_uncertainty_entropy_bits": entropy_now,
+                    "18_recommended_action_score": bandit_sel["thompson_sample"],
+                },
+            }
+            render_html(f'<div class="bento-card"><div class="sec-head"><span class="sec-title">Raw JSON Payload Inspector (All 18 Parameters)</span><span class="sec-tag">POST http://{st.session_state.fastapi_host}:{st.session_state.fastapi_port}/ingest</span></div><div class="json-viewer">{json.dumps(payload, indent=2)}</div></div>')
+
+if __name__ == "__main__":
+    main()
