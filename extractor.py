@@ -1,244 +1,279 @@
 ﻿"""
-extractor.py
-Biosignal extraction engine built on NeuroKit2 + SciPy Welch spectral fallback.
+extractor.py — Multi-modal biometric feature extractor & Indian normative calibrator.
 """
-
 from __future__ import annotations
-
-import math
-import os
-import threading
-import warnings
+import csv, math, os, threading, time
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional, Sequence
-
-import neurokit2 as nk
 import numpy as np
 import pandas as pd
 from scipy.integrate import trapezoid
 from scipy.interpolate import CubicSpline
 from scipy.signal import find_peaks, welch
 
-from bayes_engine import sanitize_csv_field
-
-
+DEFAULT_SOUTH_INDIA_CSV = os.path.join("data", "indian_norms", "south_india_hrv_normative.csv")
+DEFAULT_MGIMS_CSV = os.path.join("data", "indian_norms", "mgims_central_india_hrv.csv")
+DEFAULT_COMBINED_COHORT_CSV = os.path.join("data", "indian_norms", "indian_hrv_reference_cohorts.csv")
 DEFAULT_FULL_LOG_PATH = os.path.join("logs", "full_70_hrv_features.csv")
 _HRV_CSV_LOCK = threading.Lock()
 
+WESTERN_NORMATIVE_BASELINE: Dict[str, float] = {
+    "mean_hr_bpm": 68.0, "std_hr_bpm": 9.5, "mean_ibi_ms": 882.0, "std_ibi_ms": 112.0,
+    "rmssd_ms": 54.5, "std_rmssd_ms": 23.5, "sdnn_ms": 58.0, "std_sdnn_ms": 18.0,
+    "lf_hf_ratio": 1.85, "std_lf_hf": 1.05,
+}
 
-def _safe_float(value: Any, default: float) -> float:
+EMBEDDED_INDIAN_NORMS: Dict[str, Dict[str, Any]] = {
+    "south_indian_overall": {
+        "cohort_id": "south_indian_overall", "source_ref": "PMC13318826", "region": "South India",
+        "sample_size": 240, "sex": "All", "activity_profile": "Non-Athletic", "age_range": "18-40",
+        "mean_hr_bpm": 78.69, "std_hr_bpm": 12.46, "mean_ibi_ms": 762.5, "std_ibi_ms": 96.0,
+        "rmssd_ms": 33.21, "std_rmssd_ms": 27.91, "sdnn_ms": 41.8, "std_sdnn_ms": 19.4,
+        "lf_nu": 54.2, "hf_nu": 45.8, "lf_hf_ratio": 1.35, "std_lf_hf": 1.72,
+    },
+    "south_indian_male": {
+        "cohort_id": "south_indian_male", "source_ref": "PMC13318826", "region": "South India",
+        "sample_size": 120, "sex": "Male", "activity_profile": "Non-Athletic", "age_range": "18-40",
+        "mean_hr_bpm": 77.40, "std_hr_bpm": 11.90, "mean_ibi_ms": 775.2, "std_ibi_ms": 98.0,
+        "rmssd_ms": 34.80, "std_rmssd_ms": 26.50, "sdnn_ms": 43.2, "std_sdnn_ms": 19.8,
+        "lf_nu": 56.5, "hf_nu": 43.5, "lf_hf_ratio": 1.42, "std_lf_hf": 1.68,
+    },
+    "south_indian_female": {
+        "cohort_id": "south_indian_female", "source_ref": "PMC13318826", "region": "South India",
+        "sample_size": 120, "sex": "Female", "activity_profile": "Non-Athletic", "age_range": "18-40",
+        "mean_hr_bpm": 79.95, "std_hr_bpm": 12.85, "mean_ibi_ms": 750.5, "std_ibi_ms": 92.0,
+        "rmssd_ms": 31.60, "std_rmssd_ms": 28.40, "sdnn_ms": 40.1, "std_sdnn_ms": 18.9,
+        "lf_nu": 51.8, "hf_nu": 48.2, "lf_hf_ratio": 1.28, "std_lf_hf": 1.74,
+    },
+    "central_indian_male_non_athlete": {
+        "cohort_id": "central_indian_male_non_athlete", "source_ref": "PMC11163259", "region": "MGIMS Central India",
+        "sample_size": 80, "sex": "Male", "activity_profile": "Non-Athletic", "age_range": "18-29",
+        "mean_hr_bpm": 76.40, "std_hr_bpm": 10.80, "mean_ibi_ms": 785.0, "std_ibi_ms": 90.0,
+        "rmssd_ms": 39.20, "std_rmssd_ms": 19.50, "sdnn_ms": 44.5, "std_sdnn_ms": 17.2,
+        "lf_nu": 57.1, "hf_nu": 42.9, "lf_hf_ratio": 1.52, "std_lf_hf": 0.98,
+    },
+    "central_indian_female_non_athlete": {
+        "cohort_id": "central_indian_female_non_athlete", "source_ref": "PMC11163259", "region": "MGIMS Central India",
+        "sample_size": 80, "sex": "Female", "activity_profile": "Non-Athletic", "age_range": "18-29",
+        "mean_hr_bpm": 78.70, "std_hr_bpm": 11.20, "mean_ibi_ms": 762.0, "std_ibi_ms": 88.0,
+        "rmssd_ms": 37.80, "std_rmssd_ms": 18.80, "sdnn_ms": 42.0, "std_sdnn_ms": 16.5,
+        "lf_nu": 52.4, "hf_nu": 47.6, "lf_hf_ratio": 1.32, "std_lf_hf": 0.88,
+    },
+}
+
+def sanitize_csv_cell(value: Any) -> str:
+    text = str(value if value is not None else "").strip().replace("\r", " ").replace("\n", " ")
+    return f"'{text}" if text.startswith(("=", "+", "-", "@", "\t")) else text
+
+def _safe_float(value: Any, default: float, min_val: Optional[float] = None, max_val: Optional[float] = None) -> float:
     try:
         if isinstance(value, (pd.Series, np.ndarray, list, tuple)):
-            if len(value) == 0:
-                return float(default)
-            value = value.iloc[0] if isinstance(value, pd.Series) else value[0]
-        val = float(value)
-        if math.isfinite(val):
-            return val
+            val = float(default) if len(value) == 0 else float(value.iloc[0] if isinstance(value, pd.Series) else value[0])
+        else:
+            val = float(value)
+        if not math.isfinite(val):
+            val = float(default)
     except (TypeError, ValueError, IndexError):
-        pass
-    return float(default)
+        val = float(default)
+    if min_val is not None:
+        val = max(val, min_val)
+    if max_val is not None:
+        val = min(val, max_val)
+    return val
 
+def load_indian_normative_cohorts(
+    south_csv: str = DEFAULT_SOUTH_INDIA_CSV,
+    mgims_csv: str = DEFAULT_MGIMS_CSV,
+    combined_csv: str = DEFAULT_COMBINED_COHORT_CSV,
+) -> Dict[str, Dict[str, Any]]:
+    cohorts: Dict[str, Dict[str, Any]] = {k: dict(v) for k, v in EMBEDDED_INDIAN_NORMS.items()}
+    for path in (combined_csv, south_csv, mgims_csv):
+        if path and os.path.isfile(path) and os.path.getsize(path) > 0:
+            try:
+                df = pd.read_csv(path)
+                for _, row in df.iterrows():
+                    cid = str(row.get("cohort_id", "")).strip()
+                    if not cid:
+                        continue
+                    fb = cohorts.get(cid, EMBEDDED_INDIAN_NORMS["south_indian_overall"])
+                    mean_hr = _safe_float(row.get("mean_hr_bpm"), fb["mean_hr_bpm"], 40.0, 140.0)
+                    mean_ibi = _safe_float(row.get("mean_ibi_ms"), 60000.0 / mean_hr, 350.0, 1600.0)
+                    cohorts[cid] = {
+                        "cohort_id": cid,
+                        "source_ref": str(row.get("source_ref", fb.get("source_ref", "PMC13318826"))),
+                        "region": sanitize_csv_cell(row.get("region", fb["region"])),
+                        "sample_size": int(_safe_float(row.get("sample_size"), fb["sample_size"], 1.0)),
+                        "sex": sanitize_csv_cell(row.get("sex", fb["sex"])),
+                        "activity_profile": sanitize_csv_cell(row.get("activity_profile", fb.get("activity_profile", "Non-Athletic"))),
+                        "age_range": sanitize_csv_cell(row.get("age_range", fb["age_range"])),
+                        "mean_hr_bpm": mean_hr,
+                        "std_hr_bpm": _safe_float(row.get("std_hr_bpm"), fb.get("std_hr_bpm", 12.46), 2.0),
+                        "mean_ibi_ms": mean_ibi,
+                        "std_ibi_ms": _safe_float(row.get("std_ibi_ms"), fb["std_ibi_ms"], 15.0),
+                        "rmssd_ms": _safe_float(row.get("rmssd_ms"), fb["rmssd_ms"], 5.0),
+                        "std_rmssd_ms": _safe_float(row.get("std_rmssd_ms"), fb["std_rmssd_ms"], 4.0),
+                        "sdnn_ms": _safe_float(row.get("sdnn_ms"), fb.get("sdnn_ms", 42.0), 5.0),
+                        "std_sdnn_ms": _safe_float(row.get("std_sdnn_ms"), fb.get("std_sdnn_ms", 18.0), 4.0),
+                        "lf_nu": _safe_float(row.get("lf_nu"), fb["lf_nu"], 1.0),
+                        "hf_nu": _safe_float(row.get("hf_nu"), fb["hf_nu"], 1.0),
+                        "lf_hf_ratio": _safe_float(row.get("lf_hf_ratio"), fb["lf_hf_ratio"], 0.1),
+                        "std_lf_hf": _safe_float(row.get("std_lf_hf"), fb["std_lf_hf"], 0.15),
+                    }
+            except Exception:
+                continue
+    return cohorts
 
-def compute_welch_spectral_hrv(
-    ibi_ms: np.ndarray,
-    fs_interp: float = 4.0,
-) -> Dict[str, float]:
+def compute_welch_spectral_hrv(ibi_ms: np.ndarray, fs_interp: float = 4.0) -> Dict[str, float]:
     ibi_arr = np.asarray(ibi_ms, dtype=float).flatten()
     ibi_arr = ibi_arr[np.isfinite(ibi_arr) & (ibi_arr >= 300.0) & (ibi_arr <= 2000.0)]
-
     if len(ibi_arr) < 5:
-        return {"HRV_LF": 350.0, "HRV_HF": 300.0, "HRV_LFHF": 1.167}
-
+        return {"HRV_LF": 380.0, "HRV_HF": 281.0, "HRV_LFHF": 1.352, "lf_nu": 57.5, "hf_nu": 42.5}
     t_beats = np.cumsum(ibi_arr) / 1000.0
     t_beats = t_beats - t_beats[0]
     for i in range(1, len(t_beats)):
         if t_beats[i] <= t_beats[i - 1]:
             t_beats[i] = t_beats[i - 1] + 1e-4
-
     total_dur = float(t_beats[-1])
     if total_dur < 3.0:
-        return {"HRV_LF": 350.0, "HRV_HF": 300.0, "HRV_LFHF": 1.167}
-
+        return {"HRV_LF": 380.0, "HRV_HF": 281.0, "HRV_LFHF": 1.352, "lf_nu": 57.5, "hf_nu": 42.5}
     t_uniform = np.arange(0.0, total_dur, 1.0 / float(max(fs_interp, 1.0)))
     if len(t_uniform) < 12:
-        return {"HRV_LF": 350.0, "HRV_HF": 300.0, "HRV_LFHF": 1.167}
-
+        return {"HRV_LF": 380.0, "HRV_HF": 281.0, "HRV_LFHF": 1.352, "lf_nu": 57.5, "hf_nu": 42.5}
     try:
-        cs = CubicSpline(t_beats, ibi_arr, bc_type="natural")
-        ibi_uniform = cs(t_uniform)
+        ibi_uniform = CubicSpline(t_beats, ibi_arr, bc_type="natural")(t_uniform)
     except Exception:
         ibi_uniform = np.interp(t_uniform, t_beats, ibi_arr)
-
     ibi_detrended = ibi_uniform - np.mean(ibi_uniform)
-
     nperseg = min(len(ibi_detrended), 256)
-    noverlap = nperseg // 2
-    nfft = max(1024, nperseg * 4)
-
-    freqs, psd = welch(
-        ibi_detrended,
-        fs=fs_interp,
-        window="hann",
-        nperseg=nperseg,
-        noverlap=noverlap,
-        nfft=nfft,
-        detrend="constant",
-        scaling="density",
-    )
-
+    freqs, psd = welch(ibi_detrended, fs=fs_interp, window="hann", nperseg=nperseg, noverlap=nperseg // 2, nfft=max(512, nperseg * 2))
     lf_mask = (freqs >= 0.04) & (freqs <= 0.15)
     hf_mask = (freqs > 0.15) & (freqs <= 0.40)
-
-    lf_power = float(trapezoid(psd[lf_mask], freqs[lf_mask])) if np.any(lf_mask) else 0.0
-    hf_power = float(trapezoid(psd[hf_mask], freqs[hf_mask])) if np.any(hf_mask) else 0.0
-
-    lf_power = max(lf_power, 1e-3) if math.isfinite(lf_power) else 350.0
-    hf_power = max(hf_power, 1e-3) if math.isfinite(hf_power) else 300.0
-    lfhf = float(np.clip(lf_power / max(hf_power, 1e-6), 0.05, 25.0))
-
+    lf_p = max(float(trapezoid(psd[lf_mask], freqs[lf_mask])) if np.any(lf_mask) else 380.0, 1e-3)
+    hf_p = max(float(trapezoid(psd[hf_mask], freqs[hf_mask])) if np.any(hf_mask) else 281.0, 1e-3)
+    lfhf = float(np.clip(lf_p / max(hf_p, 1e-6), 0.05, 20.0))
+    tot = lf_p + hf_p
     return {
-        "HRV_LF": round(lf_power, 3),
-        "HRV_HF": round(hf_power, 3),
-        "HRV_LFHF": round(lfhf, 4),
+        "HRV_LF": round(lf_p, 3), "HRV_HF": round(hf_p, 3), "HRV_LFHF": round(lfhf, 4),
+        "lf_nu": round((lf_p / tot) * 100.0, 2), "hf_nu": round((hf_p / tot) * 100.0, 2),
     }
 
+def extract_streaming_features(
+    rr_ms: Optional[Sequence[float]] = None,
+    hr_bpm: Optional[float] = None,
+    spo2: Optional[float] = None,
+    ppg_raw: Optional[Sequence[float]] = None,
+    sampling_rate_hz: int = 250,
+    cohort_id: str = "south_indian_overall",
+    cohorts: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    t0 = time.perf_counter()
+    loaded_cohorts = cohorts or load_indian_normative_cohorts()
+    cohort = loaded_cohorts.get(cohort_id, loaded_cohorts["south_indian_overall"])
 
-def _compute_time_nonlinear_fallback(ibi_ms: np.ndarray) -> Dict[str, float]:
-    arr = np.asarray(ibi_ms, dtype=float).flatten()
-    arr = arr[np.isfinite(arr) & (arr >= 300.0) & (arr <= 2000.0)]
-    if len(arr) < 2:
-        arr = np.array([792.0, 804.0, 786.0, 798.0], dtype=float)
+    valid_rr = np.array([], dtype=float)
+    if rr_ms is not None and len(rr_ms) > 0:
+        arr = np.asarray(rr_ms, dtype=float).flatten()
+        valid_rr = arr[np.isfinite(arr) & (arr >= 270.0) & (arr <= 2000.0)]
 
-    mean_ibi = float(np.clip(np.mean(arr), 300.0, 2000.0))
-    hr = 60000.0 / mean_ibi
-    sdnn = float(np.std(arr, ddof=1)) if len(arr) > 1 else 25.0
-    diff_arr = np.diff(arr)
-    rmssd = float(np.sqrt(np.mean(diff_arr ** 2))) if len(diff_arr) > 0 else 25.0
+    if len(valid_rr) < 3 and ppg_raw is not None and len(ppg_raw) >= max(sampling_rate_hz * 2, 20):
+        ppg_arr = np.nan_to_num(np.asarray(ppg_raw, dtype=float).flatten(), nan=0.0, posinf=0.0, neginf=0.0)
+        std_p = float(np.std(ppg_arr))
+        if std_p > 1e-9:
+            ppg_norm = (ppg_arr - float(np.mean(ppg_arr))) / std_p
+            peaks, _ = find_peaks(ppg_norm, distance=max(int(0.32 * sampling_rate_hz), 1), prominence=0.30)
+            if len(peaks) >= 3:
+                derived = np.diff(peaks) / float(sampling_rate_hz) * 1000.0
+                valid_rr = derived[(derived >= 270.0) & (derived <= 2000.0)]
 
-    sd1 = max(rmssd / np.sqrt(2.0), 1e-3)
-    sd2_sq = max(2.0 * (sdnn ** 2) - 0.5 * (rmssd ** 2), 1e-3)
-    sd2 = max(float(np.sqrt(sd2_sq)), 1e-3)
+    clamped_hr = _safe_float(hr_bpm, cohort["mean_hr_bpm"], 30.0, 220.0) if hr_bpm is not None else None
+    if len(valid_rr) == 0:
+        base_rr = 60000.0 / clamped_hr if clamped_hr is not None else float(cohort["mean_ibi_ms"])
+        valid_rr = np.array([base_rr - 12.0, base_rr + 14.0, base_rr - 8.0, base_rr + 6.0], dtype=float)
+    elif len(valid_rr) == 1:
+        b0 = float(valid_rr[0])
+        valid_rr = np.array([b0 - 10.0, b0 + 10.0, b0], dtype=float)
 
+    mean_rr = float(np.clip(np.mean(valid_rr), 272.0, 2000.0))
+    final_hr = clamped_hr if clamped_hr is not None else float(np.clip(60000.0 / mean_rr, 30.0, 220.0))
+    sdnn = float(np.std(valid_rr, ddof=1)) if len(valid_rr) > 1 else 28.0
+    diffs = np.diff(valid_rr)
+    rmssd = float(np.sqrt(np.mean(diffs ** 2))) if len(diffs) > 0 else 26.0
+    pnn50 = float(np.sum(np.abs(diffs) > 50.0) / max(len(diffs), 1) * 100.0) if len(diffs) > 0 else 12.0
+
+    sd1 = max(rmssd / math.sqrt(2.0), 1e-3)
+    sd2 = max(math.sqrt(max(2.0 * (sdnn ** 2) - 0.5 * (rmssd ** 2), 1e-3)), 1e-3)
     csi = float(np.clip(sd2 / sd1, 0.2, 12.0))
-    cvi = float(np.log10(max(16.0 * sd1 * sd2, 1e-3)))
+    cvi = float(math.log10(max(16.0 * sd1 * sd2, 1e-3)))
 
+    if len(valid_rr) >= 8:
+        spec = compute_welch_spectral_hrv(valid_rr)
+        lf_p, hf_p, lf_hf, lf_nu, hf_nu = spec["HRV_LF"], spec["HRV_HF"], spec["HRV_LFHF"], spec["lf_nu"], spec["hf_nu"]
+    else:
+        lf_hf = float(np.clip(0.65 * csi * (35.0 / max(rmssd, 8.0)), 0.15, 12.0))
+        hf_p = round(max(rmssd * 9.2, 20.0), 2)
+        lf_p = round(hf_p * lf_hf, 2)
+        lf_nu = round((lf_hf / (1.0 + lf_hf)) * 100.0, 2)
+        hf_nu = round(100.0 - lf_nu, 2)
+
+    final_spo2 = int(round(_safe_float(spo2, 98.0, 50.0, 100.0)))
+    z_ind_hr = (final_hr - cohort["mean_hr_bpm"]) / max(cohort.get("std_hr_bpm", 12.46), 2.0)
+    z_ind_ibi = (mean_rr - cohort["mean_ibi_ms"]) / max(cohort["std_ibi_ms"], 15.0)
+    z_ind_rmssd = (rmssd - cohort["rmssd_ms"]) / max(cohort["std_rmssd_ms"], 4.0)
+    z_ind_lfhf = (lf_hf - cohort["lf_hf_ratio"]) / max(cohort["std_lf_hf"], 0.15)
+
+    z_west_hr = (final_hr - WESTERN_NORMATIVE_BASELINE["mean_hr_bpm"]) / WESTERN_NORMATIVE_BASELINE["std_hr_bpm"]
+    z_west_rmssd = (rmssd - WESTERN_NORMATIVE_BASELINE["rmssd_ms"]) / WESTERN_NORMATIVE_BASELINE["std_rmssd_ms"]
+    z_west_lfhf = (lf_hf - WESTERN_NORMATIVE_BASELINE["lf_hf_ratio"]) / WESTERN_NORMATIVE_BASELINE["std_lf_hf"]
+
+    latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
     return {
-        "Mean_IBI": round(mean_ibi, 2),
-        "HR": round(hr, 2),
-        "HRV_RMSSD": round(max(rmssd, 1.0), 2),
-        "HRV_SDNN": round(max(sdnn, 1.0), 2),
-        "HRV_CSI": round(csi, 3),
-        "HRV_CVI": round(cvi, 3),
+        "hr_bpm": round(final_hr, 2), "mean_rr_ms": round(mean_rr, 2),
+        "sdnn_ms": round(max(sdnn, 1.0), 2), "rmssd_ms": round(max(rmssd, 1.0), 2),
+        "pnn50_pct": round(pnn50, 2), "lf_hf_ratio": round(lf_hf, 4),
+        "lf_power": round(lf_p, 2), "hf_power": round(hf_p, 2),
+        "lf_nu": lf_nu, "hf_nu": hf_nu, "spo2_pct": final_spo2,
+        "csi": round(csi, 3), "cvi": round(cvi, 3), "cohort_id": cohort["cohort_id"],
+        "indian_z_scores": {
+            "z_hr": round(z_ind_hr, 3), "z_ibi": round(z_ind_ibi, 3),
+            "z_rmssd": round(z_ind_rmssd, 3), "z_lf_hf": round(z_ind_lfhf, 3),
+        },
+        "western_z_scores": {
+            "z_hr": round(z_west_hr, 3), "z_rmssd": round(z_west_rmssd, 3), "z_lf_hf": round(z_west_lfhf, 3),
+        },
+        "false_positive_stress_prevented": bool(z_west_rmssd < -0.75 and z_ind_rmssd >= -0.55),
+        "processing_latency_ms": latency_ms,
+        "Mean_IBI": round(mean_rr, 2), "HR": round(final_hr, 2),
+        "HRV_RMSSD": round(max(rmssd, 1.0), 2), "HRV_SDNN": round(max(sdnn, 1.0), 2),
+        "HRV_LF": round(lf_p, 3), "HRV_HF": round(hf_p, 3), "HRV_LFHF": round(lf_hf, 4),
+        "HRV_CSI": round(csi, 3), "HRV_CVI": round(cvi, 3),
     }
 
+def compute_session_deltas(
+    pre_metrics: Dict[str, Any],
+    post_metrics: Dict[str, Any],
+    cohort_id: str = "south_indian_overall",
+) -> Dict[str, float]:
+    cohorts = load_indian_normative_cohorts()
+    cohort = cohorts.get(cohort_id, cohorts["south_indian_overall"])
+    pre_hr = _safe_float(pre_metrics.get("hr_bpm", pre_metrics.get("HR")), cohort["mean_hr_bpm"])
+    post_hr = _safe_float(post_metrics.get("hr_bpm", post_metrics.get("HR")), cohort["mean_hr_bpm"])
+    pre_ibi = _safe_float(pre_metrics.get("mean_rr_ms", pre_metrics.get("Mean_IBI")), cohort["mean_ibi_ms"])
+    post_ibi = _safe_float(post_metrics.get("mean_rr_ms", post_metrics.get("Mean_IBI")), cohort["mean_ibi_ms"])
+    pre_rmssd = _safe_float(pre_metrics.get("rmssd_ms", pre_metrics.get("HRV_RMSSD")), cohort["rmssd_ms"])
+    post_rmssd = _safe_float(post_metrics.get("rmssd_ms", post_metrics.get("HRV_RMSSD")), cohort["rmssd_ms"])
+    pre_lfhf = _safe_float(pre_metrics.get("lf_hf_ratio", pre_metrics.get("HRV_LFHF")), cohort["lf_hf_ratio"])
+    post_lfhf = _safe_float(post_metrics.get("lf_hf_ratio", post_metrics.get("HRV_LFHF")), cohort["lf_hf_ratio"])
 
-def _clean_ppg_array(ppg_signal: np.ndarray) -> np.ndarray:
-    arr = np.asarray(ppg_signal, dtype=float).flatten().copy()
-    finite = np.isfinite(arr)
-    if not np.all(finite):
-        if np.any(finite):
-            idx = np.arange(len(arr))
-            arr[~finite] = np.interp(idx[~finite], idx[finite], arr[finite])
-        else:
-            arr = np.zeros_like(arr)
-
-    std = float(np.std(arr))
-    if std > 1e-9:
-        arr = (arr - float(np.mean(arr))) / std
-    return arr
-
-
-def _extract_peaks_from_ppg(ppg_signal: np.ndarray, sampling_rate: int) -> np.ndarray:
-    ppg_arr = _clean_ppg_array(ppg_signal)
-    if len(ppg_arr) < sampling_rate * 2:
-        raise ValueError("PPG window is too short (< 2 seconds) for peak extraction.")
-
-    peaks = np.array([], dtype=int)
-    try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            _, info = nk.ppg_process(ppg_arr, sampling_rate=sampling_rate)
-            peaks = np.asarray(info.get("PPG_Peaks", []), dtype=int)
-    except Exception:
-        peaks = np.array([], dtype=int)
-
-    if len(peaks) < max(4, int(len(ppg_arr) / sampling_rate * 0.4)):
-        try:
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore")
-                _, info_inv = nk.ppg_process(-ppg_arr, sampling_rate=sampling_rate)
-                inv_peaks = np.asarray(info_inv.get("PPG_Peaks", []), dtype=int)
-                if len(inv_peaks) > len(peaks):
-                    peaks = inv_peaks
-        except Exception:
-            pass
-
-    if len(peaks) < 4:
-        try:
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore")
-                cleaned = nk.ppg_clean(ppg_arr, sampling_rate=sampling_rate)
-        except Exception:
-            cleaned = ppg_arr - np.mean(ppg_arr)
-
-        min_dist = max(int(0.32 * sampling_rate), 1)
-        prom = max(float(np.std(cleaned)) * 0.30, 1e-6)
-        found, _ = find_peaks(cleaned, distance=min_dist, prominence=prom)
-        peaks = np.asarray(found, dtype=int)
-
-    return peaks
-
-
-def _peaks_to_valid_ibi(peaks: np.ndarray, sampling_rate: int) -> np.ndarray:
-    if len(peaks) < 2:
-        return np.array([], dtype=float)
-
-    raw_ibi = np.diff(peaks) / float(sampling_rate) * 1000.0
-    valid = raw_ibi[np.isfinite(raw_ibi) & (raw_ibi >= 300.0) & (raw_ibi <= 2000.0)]
-
-    if len(valid) >= 8:
-        med = float(np.median(valid))
-        filtered = valid[(valid >= 0.65 * med) & (valid <= 1.45 * med)]
-        if len(filtered) >= 5:
-            valid = filtered
-
-    return valid
-
-
-def _append_full_hrv_log(
-    hrv_df: pd.DataFrame,
-    capture_label: str,
-    window_start_ts: str,
-    window_end_ts: str,
-    sampling_rate: int,
-    window_beats: int,
-    log_path: str,
-) -> None:
-    log_dir = os.path.dirname(log_path)
-    if log_dir:
-        os.makedirs(log_dir, exist_ok=True)
-
-    row_df = hrv_df.copy()
-    row_df.insert(0, "window_beats", int(window_beats))
-    row_df.insert(0, "sampling_rate_hz", int(sampling_rate))
-    row_df.insert(0, "window_end_ts", sanitize_csv_field(window_end_ts))
-    row_df.insert(0, "window_start_ts", sanitize_csv_field(window_start_ts))
-    row_df.insert(0, "capture_label", sanitize_csv_field(capture_label))
-    row_df.insert(0, "logged_at_utc", sanitize_csv_field(datetime.now(timezone.utc).isoformat()))
-
-    with _HRV_CSV_LOCK:
-        if os.path.exists(log_path) and os.path.getsize(log_path) > 0:
-            try:
-                existing_df = pd.read_csv(log_path)
-                combined_df = pd.concat([existing_df, row_df], ignore_index=True)
-                combined_df.to_csv(log_path, index=False)
-                return
-            except Exception:
-                pass
-
-        row_df.to_csv(log_path, index=False)
-
+    d_hr, d_ibi, d_rmssd, d_lfhf = post_hr - pre_hr, post_ibi - pre_ibi, post_rmssd - pre_rmssd, post_lfhf - pre_lfhf
+    return {
+        "delta_hr": round(d_hr, 2), "delta_ibi": round(d_ibi, 2),
+        "delta_rmssd": round(d_rmssd, 2), "delta_lf_hf": round(d_lfhf, 4), "delta_lfhf": round(d_lfhf, 4),
+        "delta_z_hr": round(float(np.clip(d_hr / max(float(cohort.get("std_hr_bpm", 12.46)), 2.0), -5.0, 5.0)), 4),
+        "delta_z_ibi": round(float(np.clip(d_ibi / max(float(cohort["std_ibi_ms"]), 15.0), -5.0, 5.0)), 4),
+        "delta_z_rmssd": round(float(np.clip(d_rmssd / max(float(cohort["std_rmssd_ms"]), 4.0), -5.0, 5.0)), 4),
+        "delta_z_lf_hf": round(float(np.clip(d_lfhf / max(float(cohort["std_lf_hf"]), 0.15), -5.0, 5.0)), 4),
+        "delta_z_lfhf": round(float(np.clip(d_lfhf / max(float(cohort["std_lf_hf"]), 0.15), -5.0, 5.0)), 4),
+    }
 
 def extract_biometrics(
     ppg_signal: Optional[Sequence[float]] = None,
@@ -249,147 +284,32 @@ def extract_biometrics(
     window_start_ts: Optional[str] = None,
     window_end_ts: Optional[str] = None,
     log_path: str = DEFAULT_FULL_LOG_PATH,
+    log_full_70: bool = True,
 ) -> Dict[str, float]:
-    if ppg_signal is None and ibi_ms is None:
-        raise ValueError("Provide either `ppg_signal` or `ibi_ms`.")
-
     sr = int(np.clip(sampling_rate, 50, 2000))
-    now_iso = datetime.now(timezone.utc).isoformat()
-    w_start = window_start_ts or now_iso
-    w_end = window_end_ts or now_iso
-
-    if ppg_signal is not None:
-        primary_arr = np.asarray(ppg_signal, dtype=float).flatten()
-        peaks_primary = _extract_peaks_from_ppg(primary_arr, sr)
-        valid_ibi = _peaks_to_valid_ibi(peaks_primary, sr)
-    else:
-        raw_ibi = np.asarray(ibi_ms, dtype=float).flatten()
-        valid_ibi = raw_ibi[np.isfinite(raw_ibi) & (raw_ibi >= 300.0) & (raw_ibi <= 2000.0)]
-        sr = 1000
-
-    if len(valid_ibi) < 5:
-        fallback_ibi = (
-            valid_ibi if len(valid_ibi) >= 2 else np.array([792.0, 804.0, 786.0, 798.0, 790.0])
-        )
-        valid_ibi = np.resize(fallback_ibi, max(len(fallback_ibi), 12))
-
-    clean_peaks_1k = nk.intervals_to_peaks(valid_ibi, sampling_rate=1000)
-
-    if ust_ppg_signal is not None and len(ust_ppg_signal) >= sr * 4:
-        ust_peaks = _extract_peaks_from_ppg(np.asarray(ust_ppg_signal, dtype=float), sr)
-        ust_ibi = _peaks_to_valid_ibi(ust_peaks, sr)
-    elif ppg_signal is not None and len(ppg_signal) > sr * 15:
-        ust_slice = np.asarray(ppg_signal, dtype=float).flatten()[-sr * 15 :]
-        ust_peaks = _extract_peaks_from_ppg(ust_slice, sr)
-        ust_ibi = _peaks_to_valid_ibi(ust_peaks, sr)
-    else:
-        ust_ibi = valid_ibi[-min(len(valid_ibi), 20) :]
-
-    if len(ust_ibi) < 3:
-        ust_ibi = valid_ibi[-min(len(valid_ibi), 18) :]
-
-    hrv_df = pd.DataFrame()
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        try:
-            hrv_df = nk.hrv(clean_peaks_1k, sampling_rate=1000, show=False)
-        except Exception:
-            parts = []
-            for fn in (nk.hrv_time, nk.hrv_frequency, nk.hrv_nonlinear):
-                try:
-                    parts.append(fn(clean_peaks_1k, sampling_rate=1000, show=False))
-                except Exception:
-                    pass
-            if parts:
-                hrv_df = pd.concat(parts, axis=1)
-
-    ust_hrv_df = pd.DataFrame()
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        try:
-            ust_peaks_1k = nk.intervals_to_peaks(ust_ibi, sampling_rate=1000)
-            ust_hrv_df = nk.hrv_time(ust_peaks_1k, sampling_rate=1000, show=False)
-        except Exception:
-            ust_hrv_df = pd.DataFrame()
-
-    primary_fb = _compute_time_nonlinear_fallback(valid_ibi)
-    ust_fb = _compute_time_nonlinear_fallback(ust_ibi)
-    welch_fb = compute_welch_spectral_hrv(valid_ibi)
-
-    if hrv_df.empty:
-        hrv_df = pd.DataFrame(
-            [
-                {
-                    "HRV_MeanNN": primary_fb["Mean_IBI"],
-                    "HRV_SDNN": ust_fb["HRV_SDNN"],
-                    "HRV_RMSSD": ust_fb["HRV_RMSSD"],
-                    "HRV_LF": welch_fb["HRV_LF"],
-                    "HRV_HF": welch_fb["HRV_HF"],
-                    "HRV_LFHF": welch_fb["HRV_LFHF"],
-                    "HRV_CSI": primary_fb["HRV_CSI"],
-                    "HRV_CVI": primary_fb["HRV_CVI"],
-                }
-            ]
-        )
-
-    mean_ibi = _safe_float(hrv_df.get("HRV_MeanNN"), primary_fb["Mean_IBI"])
-    mean_ibi = float(np.clip(mean_ibi, 300.0, 2000.0))
-    hr = 60000.0 / mean_ibi
-
-    rmssd = _safe_float(
-        ust_hrv_df.get("HRV_RMSSD") if not ust_hrv_df.empty else hrv_df.get("HRV_RMSSD"),
-        ust_fb["HRV_RMSSD"],
+    fast = extract_streaming_features(
+        rr_ms=ibi_ms,
+        ppg_raw=ust_ppg_signal if ust_ppg_signal is not None else ppg_signal,
+        sampling_rate_hz=sr,
     )
-    sdnn = _safe_float(
-        ust_hrv_df.get("HRV_SDNN") if not ust_hrv_df.empty else hrv_df.get("HRV_SDNN"),
-        ust_fb["HRV_SDNN"],
-    )
-    if rmssd <= 0.0:
-        rmssd = ust_fb["HRV_RMSSD"]
-    if sdnn <= 0.0:
-        sdnn = ust_fb["HRV_SDNN"]
-
-    nk_lf = _safe_float(hrv_df.get("HRV_LF"), float("nan"))
-    nk_hf = _safe_float(hrv_df.get("HRV_HF"), float("nan"))
-    nk_lfhf = _safe_float(hrv_df.get("HRV_LFHF"), float("nan"))
-
-    lf = nk_lf if (math.isfinite(nk_lf) and nk_lf > 0.0) else welch_fb["HRV_LF"]
-    hf = nk_hf if (math.isfinite(nk_hf) and nk_hf > 0.0) else welch_fb["HRV_HF"]
-    if math.isfinite(nk_lfhf) and nk_lfhf > 0.0:
-        lfhf = float(np.clip(nk_lfhf, 0.05, 25.0))
-    else:
-        lfhf = float(np.clip(lf / max(hf, 1e-6), 0.05, 25.0))
-
-    csi = _safe_float(hrv_df.get("HRV_CSI"), primary_fb["HRV_CSI"])
-    cvi = _safe_float(hrv_df.get("HRV_CVI"), primary_fb["HRV_CVI"])
-    if csi <= 0.0 or csi > 15.0:
-        csi = primary_fb["HRV_CSI"]
-
-    if "HRV_LF" not in hrv_df.columns or not math.isfinite(_safe_float(hrv_df.get("HRV_LF"), float("nan"))):
-        hrv_df["HRV_LF"] = lf
-    if "HRV_HF" not in hrv_df.columns or not math.isfinite(_safe_float(hrv_df.get("HRV_HF"), float("nan"))):
-        hrv_df["HRV_HF"] = hf
-    if "HRV_LFHF" not in hrv_df.columns or not math.isfinite(_safe_float(hrv_df.get("HRV_LFHF"), float("nan"))):
-        hrv_df["HRV_LFHF"] = lfhf
-
-    _append_full_hrv_log(
-        hrv_df=hrv_df,
-        capture_label=capture_label,
-        window_start_ts=w_start,
-        window_end_ts=w_end,
-        sampling_rate=sr,
-        window_beats=len(valid_ibi) + 1,
-        log_path=log_path,
-    )
-
-    return {
-        "Mean_IBI": round(mean_ibi, 2),
-        "HR": round(hr, 2),
-        "HRV_RMSSD": round(rmssd, 2),
-        "HRV_SDNN": round(sdnn, 2),
-        "HRV_LF": round(lf, 3),
-        "HRV_HF": round(hf, 3),
-        "HRV_LFHF": round(lfhf, 4),
-        "HRV_CSI": round(csi, 3),
-        "HRV_CVI": round(cvi, 3),
-    }
+    if log_full_70 and log_path:
+        log_dir = os.path.dirname(log_path)
+        if log_dir:
+            os.makedirs(log_dir, exist_ok=True)
+        now_iso = datetime.now(timezone.utc).isoformat()
+        row = {
+            "logged_at_utc": sanitize_csv_cell(now_iso), "capture_label": sanitize_csv_cell(capture_label),
+            "window_start_ts": sanitize_csv_cell(window_start_ts or now_iso),
+            "window_end_ts": sanitize_csv_cell(window_end_ts or now_iso),
+            "sampling_rate_hz": sr, "HRV_MeanNN": fast["Mean_IBI"], "HRV_SDNN": fast["HRV_SDNN"],
+            "HRV_RMSSD": fast["HRV_RMSSD"], "HRV_pNN50": fast["pnn50_pct"], "HRV_LF": fast["HRV_LF"],
+            "HRV_HF": fast["HRV_HF"], "HRV_LFHF": fast["HRV_LFHF"], "HRV_CSI": fast["HRV_CSI"], "HRV_CVI": fast["HRV_CVI"],
+        }
+        with _HRV_CSV_LOCK:
+            exists = os.path.exists(log_path) and os.path.getsize(log_path) > 0
+            with open(log_path, mode="a", newline="", encoding="utf-8") as f:
+                w = csv.DictWriter(f, fieldnames=list(row.keys()))
+                if not exists:
+                    w.writeheader()
+                w.writerow(row)
+    return fast

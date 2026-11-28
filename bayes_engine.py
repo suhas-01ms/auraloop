@@ -1,294 +1,114 @@
 ﻿"""
-bayes_engine.py
-Exact discrete Bayesian hypothesis tracker, Expected Information Gain (EIG)
-evaluator, and Thompson Sampling Multi-Armed Bandit controller calibrated to
-Indian population HRV reference norms.
+bayes_engine.py — Discrete Bayesian Belief Update Engine + Multi-Armed Bandit (Thompson Sampling & UCB1).
 """
-
 from __future__ import annotations
-
-import math
-import os
-import re
-import threading
+import csv, math, os, threading, time
 from datetime import datetime, timezone
-from typing import Any, Dict, Iterable, Optional, Tuple
-
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 import numpy as np
-import pandas as pd
-from scipy.stats import multivariate_normal
+from extractor import DEFAULT_COMBINED_COHORT_CSV, compute_session_deltas, load_indian_normative_cohorts, sanitize_csv_cell
 
+H1_COGNITIVE_OVERLOAD = "H1_COGNITIVE_OVERLOAD"
+H2_AUTONOMIC_FATIGUE = "H2_AUTONOMIC_FATIGUE"
+H3_OPTIMAL_BASELINE = "H3_OPTIMAL_BASELINE"
+CANONICAL_HYPOTHESES: Tuple[str, str, str] = (H1_COGNITIVE_OVERLOAD, H2_AUTONOMIC_FATIGUE, H3_OPTIMAL_BASELINE)
 
 HYPOTHESES: Dict[str, str] = {
+    H1_COGNITIVE_OVERLOAD: "Cognitive Overload (Mental / Sympathetic Load)",
+    H2_AUTONOMIC_FATIGUE: "Autonomic Fatigue (Parasympathetic Depletion)",
+    H3_OPTIMAL_BASELINE: "Optimal Baseline (Regulated Physiological State)",
     "H1_stress": "Acute Sympathetic Overdrive",
     "H2_fatigue": "Cognitive / Mental Fatigue",
-    "H3_somatic": "Somatic Load / Dehydration",
+    "H3_somatic": "Somatic Load / Optimal Baseline",
+}
+
+LEGACY_HYPOTHESIS_MAP: Dict[str, str] = {
+    "H1_stress": H1_COGNITIVE_OVERLOAD, "H2_fatigue": H2_AUTONOMIC_FATIGUE, "H3_somatic": H3_OPTIMAL_BASELINE,
+    H1_COGNITIVE_OVERLOAD: H1_COGNITIVE_OVERLOAD, H2_AUTONOMIC_FATIGUE: H2_AUTONOMIC_FATIGUE, H3_OPTIMAL_BASELINE: H3_OPTIMAL_BASELINE,
+}
+REVERSE_LEGACY_MAP: Dict[str, str] = {
+    H1_COGNITIVE_OVERLOAD: "H1_stress", H2_AUTONOMIC_FATIGUE: "H2_fatigue", H3_OPTIMAL_BASELINE: "H3_somatic",
+}
+HYPOTHESIS_IDS: Tuple[str, ...] = ("H1_stress", "H2_fatigue", "H3_somatic")
+
+CANDIDATE_ARMS: Dict[str, Dict[str, str]] = {
+    "box_breathing_60s": {
+        "id": "box_breathing_60s", "title": "60s Box Breathing (4-4-4-4)",
+        "instructions": "Inhale 4s · Hold 4s · Exhale 4s · Hold 4s to stabilize baroreflex resonance.",
+        "target_hypothesis": H1_COGNITIVE_OVERLOAD,
+    },
+    "breathing_478_60s": {
+        "id": "breathing_478_60s", "title": "60s 4-7-8 Autonomic Reset",
+        "instructions": "Inhale quietly through nose 4s · Hold 7s · Exhale slowly 8s to trigger vagal braking.",
+        "target_hypothesis": H2_AUTONOMIC_FATIGUE,
+    },
+    "active_rest_60s": {
+        "id": "active_rest_60s", "title": "60s Active Postural & Hydration Reset",
+        "instructions": "Stand or extend thoracic spine, roll shoulders back, and sip water slowly.",
+        "target_hypothesis": H3_OPTIMAL_BASELINE,
+    },
+    "visual_decompression_60s": {
+        "id": "visual_decompression_60s", "title": "60s Eyes-Closed Visual Decompression",
+        "instructions": "Close eyes completely, relax extraocular and jaw muscles, and offload visual cortex.",
+        "target_hypothesis": H1_COGNITIVE_OVERLOAD,
+    },
+}
+
+INTERVENTION_ALIAS_MAP: Dict[str, str] = {
+    "A1_breathing": "breathing_478_60s", "A2_sensory_rest": "visual_decompression_60s",
+    "A3_hydration_stretch": "active_rest_60s", "A4_box_breathing": "box_breathing_60s",
+    "box_breathing_60s": "box_breathing_60s", "breathing_478_60s": "breathing_478_60s",
+    "active_rest_60s": "active_rest_60s", "visual_decompression_60s": "visual_decompression_60s",
 }
 
 INTERVENTIONS: Dict[str, Dict[str, str]] = {
-    "A1_breathing": {
-        "title": "60s Paced Resonance Breathing",
-        "instructions": (
-            "Inhale smoothly through your nose for 4 seconds, pause gently, "
-            "and exhale slowly for 6 seconds to stimulate vagal recovery."
-        ),
-    },
-    "A2_sensory_rest": {
-        "title": "60s Eyes-Closed Sensory Offload",
-        "instructions": (
-            "Close your eyes, look away from all screens, soften your jaw "
-            "and shoulders, and rest in passive silence."
-        ),
-    },
-    "A3_hydration_stretch": {
-        "title": "60s Hydration + Posture Reset",
-        "instructions": (
-            "Stand or elongate your spine, decompress your neck and shoulders, "
-            "and slowly drink 150–200 ml of water."
-        ),
-    },
+    **CANDIDATE_ARMS,
+    "A1_breathing": CANDIDATE_ARMS["breathing_478_60s"],
+    "A2_sensory_rest": CANDIDATE_ARMS["visual_decompression_60s"],
+    "A3_hydration_stretch": CANDIDATE_ARMS["active_rest_60s"],
 }
+INTERVENTION_IDS: Tuple[str, ...] = tuple(CANDIDATE_ARMS.keys())
 
-HYPOTHESIS_IDS: Tuple[str, ...] = tuple(HYPOTHESES.keys())
-INTERVENTION_IDS: Tuple[str, ...] = tuple(INTERVENTIONS.keys())
-
-DEFAULT_COHORT_CSV_PATH = os.path.join("data", "indian_norms", "indian_hrv_reference_cohorts.csv")
+DEFAULT_COHORT_CSV_PATH = DEFAULT_COMBINED_COHORT_CSV
 DEFAULT_CONVERGENCE_LOG_PATH = os.path.join("logs", "convergence_log.csv")
 DEFAULT_COHORT_ID = "south_indian_overall"
-CONVERGENCE_THRESHOLD = 0.80
+CONVERGENCE_THRESHOLD = 0.85
+_CONV_LOG_LOCK = threading.Lock()
 
-_CSV_LOCK = threading.Lock()
-_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_\-\.]+$")
-
-EMBEDDED_INDIAN_COHORTS: Dict[str, Dict[str, Any]] = {
-    "south_indian_overall": {
-        "cohort_id": "south_indian_overall",
-        "region": "South India",
-        "sample_size": 200,
-        "sex": "All",
-        "age_range": "18-30",
-        "mean_ibi_ms": 792.0,
-        "std_ibi_ms": 96.0,
-        "mean_hr_bpm": 75.8,
-        "rmssd_ms": 42.5,
-        "std_rmssd_ms": 21.0,
-        "lf_nu": 54.2,
-        "hf_nu": 45.8,
-        "lf_hf_ratio": 1.38,
-        "std_lf_hf": 0.92,
+GAUSSIAN_LIKELIHOOD_MODELS: Dict[str, Dict[str, Dict[str, Tuple[float, float, float]]]] = {
+    "box_breathing_60s": {
+        H1_COGNITIVE_OVERLOAD: {"mu": (-6.5, 9.5, -0.75), "sigma": (3.8, 4.5, 0.45)},
+        H2_AUTONOMIC_FATIGUE: {"mu": (-2.8, 4.2, -0.30), "sigma": (3.8, 4.5, 0.45)},
+        H3_OPTIMAL_BASELINE: {"mu": (-1.0, 1.5, -0.10), "sigma": (3.5, 4.0, 0.40)},
     },
-    "south_indian_male": {
-        "cohort_id": "south_indian_male",
-        "region": "South India",
-        "sample_size": 100,
-        "sex": "Male",
-        "age_range": "18-30",
-        "mean_ibi_ms": 808.0,
-        "std_ibi_ms": 98.0,
-        "mean_hr_bpm": 74.3,
-        "rmssd_ms": 44.0,
-        "std_rmssd_ms": 22.0,
-        "lf_nu": 56.5,
-        "hf_nu": 43.5,
-        "lf_hf_ratio": 1.48,
-        "std_lf_hf": 0.96,
+    "breathing_478_60s": {
+        H1_COGNITIVE_OVERLOAD: {"mu": (-3.2, 4.8, -0.35), "sigma": (3.8, 4.5, 0.45)},
+        H2_AUTONOMIC_FATIGUE: {"mu": (-7.2, 11.4, -0.88), "sigma": (3.8, 4.5, 0.45)},
+        H3_OPTIMAL_BASELINE: {"mu": (-1.2, 1.8, -0.12), "sigma": (3.5, 4.0, 0.40)},
     },
-    "south_indian_female": {
-        "cohort_id": "south_indian_female",
-        "region": "South India",
-        "sample_size": 100,
-        "sex": "Female",
-        "age_range": "18-30",
-        "mean_ibi_ms": 776.0,
-        "std_ibi_ms": 92.0,
-        "mean_hr_bpm": 77.3,
-        "rmssd_ms": 41.0,
-        "std_rmssd_ms": 20.0,
-        "lf_nu": 51.8,
-        "hf_nu": 48.2,
-        "lf_hf_ratio": 1.28,
-        "std_lf_hf": 0.85,
+    "visual_decompression_60s": {
+        H1_COGNITIVE_OVERLOAD: {"mu": (-5.8, 8.6, -0.68), "sigma": (3.8, 4.5, 0.45)},
+        H2_AUTONOMIC_FATIGUE: {"mu": (-3.5, 5.2, -0.38), "sigma": (3.8, 4.5, 0.45)},
+        H3_OPTIMAL_BASELINE: {"mu": (-0.8, 1.2, -0.08), "sigma": (3.5, 4.0, 0.40)},
     },
-    "central_indian_male_non_athlete": {
-        "cohort_id": "central_indian_male_non_athlete",
-        "region": "Central India",
-        "sample_size": 80,
-        "sex": "Male",
-        "age_range": "18-25",
-        "mean_ibi_ms": 785.0,
-        "std_ibi_ms": 90.0,
-        "mean_hr_bpm": 76.4,
-        "rmssd_ms": 39.2,
-        "std_rmssd_ms": 19.5,
-        "lf_nu": 57.1,
-        "hf_nu": 42.9,
-        "lf_hf_ratio": 1.52,
-        "std_lf_hf": 0.98,
-    },
-    "central_indian_female_non_athlete": {
-        "cohort_id": "central_indian_female_non_athlete",
-        "region": "Central India",
-        "sample_size": 80,
-        "sex": "Female",
-        "age_range": "18-25",
-        "mean_ibi_ms": 762.0,
-        "std_ibi_ms": 88.0,
-        "mean_hr_bpm": 78.7,
-        "rmssd_ms": 37.8,
-        "std_rmssd_ms": 18.8,
-        "lf_nu": 52.4,
-        "hf_nu": 47.6,
-        "lf_hf_ratio": 1.32,
-        "std_lf_hf": 0.88,
+    "active_rest_60s": {
+        H1_COGNITIVE_OVERLOAD: {"mu": (-1.0, 1.5, -0.08), "sigma": (3.8, 4.5, 0.45)},
+        H2_AUTONOMIC_FATIGUE: {"mu": (-2.2, 3.5, -0.22), "sigma": (3.8, 4.5, 0.45)},
+        H3_OPTIMAL_BASELINE: {"mu": (-5.4, 8.8, -0.65), "sigma": (3.6, 4.2, 0.42)},
     },
 }
-
 
 def sanitize_csv_field(value: Any) -> str:
-    """Prevent CSV formula injection by neutralizing leading dangerous characters."""
-    text = str(value if value is not None else "").strip()
-    text = text.replace("\r", " ").replace("\n", " ")
-    if text.startswith(("=", "+", "-", "@", "\t")):
-        return f"'{text}"
-    return text
-
-
-def _safe_num(val: Any, default: float, min_val: Optional[float] = None) -> float:
-    """Parse finite numeric value safely with optional lower clamp."""
-    try:
-        num = float(val)
-        if not math.isfinite(num):
-            num = float(default)
-    except (TypeError, ValueError):
-        num = float(default)
-    if min_val is not None:
-        num = max(num, min_val)
-    return num
-
+    return sanitize_csv_cell(value)
 
 def load_indian_cohorts(csv_path: str = DEFAULT_COHORT_CSV_PATH) -> Dict[str, Dict[str, Any]]:
-    """Dynamically load Indian normative HRV reference cohorts from CSV via pandas."""
-    cohorts: Dict[str, Dict[str, Any]] = {k: dict(v) for k, v in EMBEDDED_INDIAN_COHORTS.items()}
+    return load_indian_normative_cohorts(combined_csv=csv_path)
 
-    if csv_path and os.path.isfile(csv_path) and os.path.getsize(csv_path) > 0:
-        try:
-            df = pd.read_csv(csv_path)
-            if "cohort_id" in df.columns and len(df) > 0:
-                loaded: Dict[str, Dict[str, Any]] = {}
-                for _, row in df.iterrows():
-                    cid = str(row["cohort_id"]).strip()
-                    if not cid or not _SAFE_ID_RE.match(cid):
-                        continue
-                    fb = cohorts.get(cid, EMBEDDED_INDIAN_COHORTS[DEFAULT_COHORT_ID])
-                    loaded[cid] = {
-                        "cohort_id": cid,
-                        "region": sanitize_csv_field(row.get("region", fb["region"])),
-                        "sample_size": int(_safe_num(row.get("sample_size"), fb["sample_size"], 1.0)),
-                        "sex": sanitize_csv_field(row.get("sex", fb["sex"])),
-                        "age_range": sanitize_csv_field(row.get("age_range", fb["age_range"])),
-                        "mean_ibi_ms": _safe_num(row.get("mean_ibi_ms"), fb["mean_ibi_ms"], 350.0),
-                        "std_ibi_ms": _safe_num(row.get("std_ibi_ms"), fb["std_ibi_ms"], 15.0),
-                        "mean_hr_bpm": _safe_num(row.get("mean_hr_bpm"), fb["mean_hr_bpm"], 40.0),
-                        "rmssd_ms": _safe_num(row.get("rmssd_ms"), fb["rmssd_ms"], 5.0),
-                        "std_rmssd_ms": _safe_num(row.get("std_rmssd_ms"), fb["std_rmssd_ms"], 4.0),
-                        "lf_nu": _safe_num(row.get("lf_nu"), fb["lf_nu"], 1.0),
-                        "hf_nu": _safe_num(row.get("hf_nu"), fb["hf_nu"], 1.0),
-                        "lf_hf_ratio": _safe_num(row.get("lf_hf_ratio"), fb["lf_hf_ratio"], 0.1),
-                        "std_lf_hf": _safe_num(row.get("std_lf_hf"), fb["std_lf_hf"], 0.15),
-                    }
-                if loaded:
-                    return loaded
-        except Exception:
-            pass
-
-    return cohorts
-
-
-def get_cohort_reference(
-    cohort_id: str = DEFAULT_COHORT_ID,
-    csv_path: str = DEFAULT_COHORT_CSV_PATH,
-) -> Dict[str, Any]:
-    """Return normative parameters for a specific Indian cohort_id."""
-    cohorts = load_indian_cohorts(csv_path=csv_path)
-    if cohort_id in cohorts:
-        return dict(cohorts[cohort_id])
-    if DEFAULT_COHORT_ID in cohorts:
-        return dict(cohorts[DEFAULT_COHORT_ID])
-    return dict(next(iter(cohorts.values())))
-
-
-def _build_cov(
-    stds: Tuple[float, float, float],
-    rho_ibi_rmssd: float = 0.35,
-    rho_ibi_lfhf: float = -0.30,
-    rho_rmssd_lfhf: float = -0.35,
-) -> np.ndarray:
-    """Construct a strictly symmetric positive-definite 3x3 covariance matrix."""
-    s0, s1, s2 = stds
-    corr = np.array(
-        [
-            [1.0, rho_ibi_rmssd, rho_ibi_lfhf],
-            [rho_ibi_rmssd, 1.0, rho_rmssd_lfhf],
-            [rho_ibi_lfhf, rho_rmssd_lfhf, 1.0],
-        ],
-        dtype=float,
-    )
-    diag = np.diag([s0, s1, s2])
-    cov = diag @ corr @ diag
-    return 0.5 * (cov + cov.T) + np.eye(3, dtype=float) * 1e-6
-
-
-Z_LIKELIHOOD_MATRIX: Dict[str, Dict[str, Dict[str, np.ndarray]]] = {
-    "A1_breathing": {
-        "H1_stress": {
-            "mu": np.array([0.82, 0.78, -0.95], dtype=float),
-            "cov": _build_cov((0.46, 0.48, 0.56)),
-        },
-        "H2_fatigue": {
-            "mu": np.array([0.22, 0.18, -0.22], dtype=float),
-            "cov": _build_cov((0.42, 0.44, 0.48)),
-        },
-        "H3_somatic": {
-            "mu": np.array([0.08, 0.06, -0.05], dtype=float),
-            "cov": _build_cov((0.42, 0.44, 0.48)),
-        },
-    },
-    "A2_sensory_rest": {
-        "H1_stress": {
-            "mu": np.array([0.18, 0.16, -0.20], dtype=float),
-            "cov": _build_cov((0.42, 0.44, 0.48)),
-        },
-        "H2_fatigue": {
-            "mu": np.array([0.72, 0.68, -0.82], dtype=float),
-            "cov": _build_cov((0.46, 0.48, 0.52)),
-        },
-        "H3_somatic": {
-            "mu": np.array([0.10, 0.08, -0.08], dtype=float),
-            "cov": _build_cov((0.42, 0.44, 0.48)),
-        },
-    },
-    "A3_hydration_stretch": {
-        "H1_stress": {
-            "mu": np.array([0.05, 0.04, 0.05], dtype=float),
-            "cov": _build_cov((0.42, 0.44, 0.48)),
-        },
-        "H2_fatigue": {
-            "mu": np.array([0.16, 0.14, -0.15], dtype=float),
-            "cov": _build_cov((0.42, 0.44, 0.48)),
-        },
-        "H3_somatic": {
-            "mu": np.array([0.76, 0.72, -0.88], dtype=float),
-            "cov": _build_cov((0.46, 0.48, 0.54)),
-        },
-    },
-}
-
-WEARABLE_NOISE_RAW = np.array([8.0, 2.5, 0.12], dtype=float)
-
+def get_cohort_reference(cohort_id: str = DEFAULT_COHORT_ID, csv_path: str = DEFAULT_COHORT_CSV_PATH) -> Dict[str, Any]:
+    cohorts = load_indian_normative_cohorts(combined_csv=csv_path)
+    return dict(cohorts.get(cohort_id, cohorts[DEFAULT_COHORT_ID]))
 
 class BayesianBiometricEngine:
-    """Autonomous Closed-Loop Bayesian & Thompson Sampling Bandit Controller."""
-
     def __init__(
         self,
         log_path: str = DEFAULT_CONVERGENCE_LOG_PATH,
@@ -299,23 +119,37 @@ class BayesianBiometricEngine:
     ) -> None:
         self.log_path = log_path
         self.cohort_csv_path = cohort_csv_path
-        self.cohorts = load_indian_cohorts(csv_path=cohort_csv_path)
+        self.cohorts = load_indian_normative_cohorts(combined_csv=cohort_csv_path)
         self.cohort_id = cohort_id if cohort_id in self.cohorts else DEFAULT_COHORT_ID
-        self.convergence_threshold = float(np.clip(convergence_threshold, 0.5, 0.99))
+        self.convergence_threshold = float(np.clip(convergence_threshold, 0.50, 0.99))
         self.rng = np.random.default_rng(seed)
-
-        self.posteriors: Dict[str, float] = {h: 1.0 / len(HYPOTHESIS_IDS) for h in HYPOTHESIS_IDS}
-        self.bandit_alpha: Dict[str, float] = {a: 1.5 for a in INTERVENTION_IDS}
-        self.bandit_beta: Dict[str, float] = {a: 1.5 for a in INTERVENTION_IDS}
+        self.beliefs: Dict[str, float] = {h: 1.0 / 3.0 for h in CANONICAL_HYPOTHESES}
+        self.bandit_alpha: Dict[str, float] = {arm: 2.0 for arm in CANDIDATE_ARMS}
+        self.bandit_beta: Dict[str, float] = {arm: 1.5 for arm in CANDIDATE_ARMS}
+        self.bandit_pulls: Dict[str, int] = {arm: 1 for arm in CANDIDATE_ARMS}
+        self.bandit_reward_sum: Dict[str, float] = {arm: 0.65 for arm in CANDIDATE_ARMS}
+        self.total_bandit_pulls: int = len(CANDIDATE_ARMS)
         self.iteration: int = 0
+        self.last_selected_arm: str = "box_breathing_60s"
+
+    @property
+    def posteriors(self) -> Dict[str, float]:
+        return {
+            H1_COGNITIVE_OVERLOAD: self.beliefs[H1_COGNITIVE_OVERLOAD],
+            H2_AUTONOMIC_FATIGUE: self.beliefs[H2_AUTONOMIC_FATIGUE],
+            H3_OPTIMAL_BASELINE: self.beliefs[H3_OPTIMAL_BASELINE],
+            "H1_stress": self.beliefs[H1_COGNITIVE_OVERLOAD],
+            "H2_fatigue": self.beliefs[H2_AUTONOMIC_FATIGUE],
+            "H3_somatic": self.beliefs[H3_OPTIMAL_BASELINE],
+        }
+
+    @posteriors.setter
+    def posteriors(self, new_probs: Dict[str, float]) -> None:
+        self.set_priors(new_probs)
 
     def get_cohort(self, cohort_id: Optional[str] = None) -> Dict[str, Any]:
         cid = cohort_id or self.cohort_id
-        if cid in self.cohorts:
-            return dict(self.cohorts[cid])
-        if DEFAULT_COHORT_ID in self.cohorts:
-            return dict(self.cohorts[DEFAULT_COHORT_ID])
-        return dict(next(iter(self.cohorts.values())))
+        return dict(self.cohorts.get(cid, self.cohorts[DEFAULT_COHORT_ID]))
 
     def set_cohort(self, cohort_id: str) -> Dict[str, Any]:
         if cohort_id in self.cohorts:
@@ -323,355 +157,262 @@ class BayesianBiometricEngine:
         return self.get_cohort(self.cohort_id)
 
     def reset(self) -> None:
-        self.posteriors = {h: 1.0 / len(HYPOTHESIS_IDS) for h in HYPOTHESIS_IDS}
-        self.bandit_alpha = {a: 1.5 for a in INTERVENTION_IDS}
-        self.bandit_beta = {a: 1.5 for a in INTERVENTION_IDS}
+        self.beliefs = {h: 1.0 / 3.0 for h in CANONICAL_HYPOTHESES}
+        self.bandit_alpha = {arm: 2.0 for arm in CANDIDATE_ARMS}
+        self.bandit_beta = {arm: 1.5 for arm in CANDIDATE_ARMS}
+        self.bandit_pulls = {arm: 1 for arm in CANDIDATE_ARMS}
+        self.bandit_reward_sum = {arm: 0.65 for arm in CANDIDATE_ARMS}
+        self.total_bandit_pulls = len(CANDIDATE_ARMS)
         self.iteration = 0
 
     @staticmethod
     def normalize_probs(probs: Dict[str, float], floor: float = 1e-4) -> Dict[str, float]:
-        cleaned: Dict[str, float] = {}
-        for h in HYPOTHESIS_IDS:
-            val = _safe_num(probs.get(h), 1.0 / len(HYPOTHESIS_IDS), floor)
-            cleaned[h] = val
-        total = sum(cleaned.values())
-        if total <= 0.0 or not math.isfinite(total):
-            return {h: 1.0 / len(HYPOTHESIS_IDS) for h in HYPOTHESIS_IDS}
-        return {h: cleaned[h] / total for h in HYPOTHESIS_IDS}
+        mapped: Dict[str, float] = {h: 0.0 for h in CANONICAL_HYPOTHESES}
+        for k, v in probs.items():
+            if k in LEGACY_HYPOTHESIS_MAP:
+                target = LEGACY_HYPOTHESIS_MAP[k]
+                try:
+                    fval = float(v)
+                    if math.isfinite(fval) and fval > 0.0:
+                        mapped[target] = max(mapped[target], fval)
+                except (TypeError, ValueError):
+                    pass
+        for h in CANONICAL_HYPOTHESES:
+            if mapped[h] < floor:
+                mapped[h] = floor
+        tot = sum(mapped.values())
+        return {h: mapped[h] / tot for h in CANONICAL_HYPOTHESES}
 
     def set_priors(self, priors: Dict[str, float]) -> Dict[str, float]:
-        self.posteriors = self.normalize_probs(priors, floor=0.02)
-        return dict(self.posteriors)
+        self.beliefs = self.normalize_probs(priors, floor=0.02)
+        return self.posteriors
 
     @staticmethod
-    def shannon_entropy(probs: Dict[str, float]) -> float:
-        entropy = 0.0
-        for h in HYPOTHESIS_IDS:
-            p = _safe_num(probs.get(h), 0.0)
+    def shannon_entropy(probs: Optional[Dict[str, float]] = None) -> float:
+        if probs is None:
+            return 1.5850
+        if H1_COGNITIVE_OVERLOAD in probs:
+            vals = [probs[h] for h in CANONICAL_HYPOTHESES]
+        else:
+            vals = [probs.get("H1_stress", 1 / 3), probs.get("H2_fatigue", 1 / 3), probs.get("H3_somatic", 1 / 3)]
+        tot = sum(max(float(v), 0.0) for v in vals)
+        if tot <= 0.0:
+            return 1.5850
+        ent = 0.0
+        for v in vals:
+            p = float(v) / tot
             if p > 1e-12:
-                entropy -= p * math.log2(p)
-        return float(max(entropy, 0.0))
+                ent -= p * math.log2(p)
+        return round(float(max(ent, 0.0)), 4)
 
     @property
     def is_converged(self) -> bool:
-        return max(self.posteriors.values()) >= self.convergence_threshold
+        return max(self.beliefs.values()) >= self.convergence_threshold
 
     def compute_cohort_z_deltas(
-        self,
-        pre_metrics: Dict[str, float],
-        post_metrics: Dict[str, float],
-        cohort_id: str = DEFAULT_COHORT_ID,
+        self, pre_metrics: Dict[str, Any], post_metrics: Dict[str, Any], cohort_id: str = DEFAULT_COHORT_ID
     ) -> Tuple[np.ndarray, Dict[str, float]]:
-        cohort = self.get_cohort(cohort_id)
-        std_ibi = max(float(cohort["std_ibi_ms"]), 15.0)
-        std_rmssd = max(float(cohort["std_rmssd_ms"]), 4.0)
-        std_lfhf = max(float(cohort["std_lf_hf"]), 0.15)
+        deltas = compute_session_deltas(pre_metrics, post_metrics, cohort_id=cohort_id)
+        return np.array([deltas["delta_z_ibi"], deltas["delta_z_rmssd"], deltas["delta_z_lfhf"]], dtype=float), deltas
 
-        pre_ibi = _safe_num(pre_metrics.get("Mean_IBI"), cohort["mean_ibi_ms"])
-        post_ibi = _safe_num(post_metrics.get("Mean_IBI"), cohort["mean_ibi_ms"])
-        pre_rmssd = _safe_num(pre_metrics.get("HRV_RMSSD"), cohort["rmssd_ms"])
-        post_rmssd = _safe_num(post_metrics.get("HRV_RMSSD"), cohort["rmssd_ms"])
-        pre_lfhf = _safe_num(pre_metrics.get("HRV_LFHF"), cohort["lf_hf_ratio"])
-        post_lfhf = _safe_num(post_metrics.get("HRV_LFHF"), cohort["lf_hf_ratio"])
-
-        d_ibi = float(post_ibi - pre_ibi)
-        d_rmssd = float(post_rmssd - pre_rmssd)
-        d_lfhf = float(post_lfhf - pre_lfhf)
-
-        dz_ibi = float(np.clip(d_ibi / std_ibi, -6.0, 6.0))
-        dz_rmssd = float(np.clip(d_rmssd / std_rmssd, -6.0, 6.0))
-        dz_lfhf = float(np.clip(d_lfhf / std_lfhf, -6.0, 6.0))
-
-        z_vec = np.array([dz_ibi, dz_rmssd, dz_lfhf], dtype=float)
-        details = {
-            "delta_ibi": round(d_ibi, 2),
-            "delta_rmssd": round(d_rmssd, 2),
-            "delta_lfhf": round(d_lfhf, 4),
-            "delta_z_ibi": round(dz_ibi, 4),
-            "delta_z_rmssd": round(dz_rmssd, 4),
-            "delta_z_lfhf": round(dz_lfhf, 4),
-        }
-        return z_vec, details
-
-    def _effective_z_cov(self, base_cov: np.ndarray, cohort_id: str) -> np.ndarray:
-        cohort = self.get_cohort(cohort_id)
-        cohort_stds = np.array(
-            [
-                max(float(cohort["std_ibi_ms"]), 15.0),
-                max(float(cohort["std_rmssd_ms"]), 4.0),
-                max(float(cohort["std_lf_hf"]), 0.15),
-            ],
-            dtype=float,
-        )
-        sensor_z_var = (WEARABLE_NOISE_RAW / cohort_stds) ** 2
-        cov = base_cov + np.diag(sensor_z_var) + np.eye(3, dtype=float) * 1e-6
-        return 0.5 * (cov + cov.T)
-
-    def _compute_posterior_batch(
-        self,
-        prior_vec: np.ndarray,
-        action_id: str,
-        z_deltas_batch: np.ndarray,
-        cohort_id: str = DEFAULT_COHORT_ID,
-    ) -> np.ndarray:
-        z_2d = np.atleast_2d(np.asarray(z_deltas_batch, dtype=float))
-        z_2d = np.nan_to_num(z_2d, nan=0.0, posinf=6.0, neginf=-6.0)
-        log_priors = np.log(np.clip(prior_vec, 1e-12, 1.0))
-        log_joints = np.zeros((len(z_2d), len(HYPOTHESIS_IDS)), dtype=float)
-
-        for idx, hyp in enumerate(HYPOTHESIS_IDS):
-            params = Z_LIKELIHOOD_MATRIX[action_id][hyp]
-            eff_cov = self._effective_z_cov(params["cov"], cohort_id=cohort_id)
-            log_lik = multivariate_normal.logpdf(
-                z_2d,
-                mean=params["mu"],
-                cov=eff_cov,
-                allow_singular=True,
-            )
-            log_joints[:, idx] = log_priors[idx] + np.atleast_1d(log_lik)
-
-        max_log = np.max(log_joints, axis=1, keepdims=True)
-        unnorm = np.exp(np.clip(log_joints - max_log, -500.0, 0.0))
-        denom = np.sum(unnorm, axis=1, keepdims=True)
-        denom = np.where(denom <= 0.0, 1.0, denom)
-        return unnorm / denom
-
-    def expected_information_gain(
-        self,
-        action_id: str,
-        cohort_id: str = DEFAULT_COHORT_ID,
-        n_samples: int = 300,
+    @staticmethod
+    def _gaussian_log_likelihood(
+        delta_vec: Tuple[float, float, float], mu: Tuple[float, float, float], sigma: Tuple[float, float, float]
     ) -> float:
-        if action_id not in Z_LIKELIHOOD_MATRIX:
-            raise ValueError(f"Unknown intervention action: {action_id}")
+        log_lik = 0.0
+        for x, m, s in zip(delta_vec, mu, sigma):
+            var = max(s * s, 1e-4)
+            log_lik += -0.5 * math.log(2.0 * math.pi * var) - 0.5 * ((x - m) ** 2) / var
+        return log_lik
 
-        cid = cohort_id or self.cohort_id
-        n_samples = int(np.clip(n_samples, 30, 5000))
-        current_entropy = self.shannon_entropy(self.posteriors)
-        prior_vec = np.array([self.posteriors[h] for h in HYPOTHESIS_IDS], dtype=float)
+    def expected_information_gain(self, action_id: str, cohort_id: str = DEFAULT_COHORT_ID, n_samples: int = 90) -> float:
+        arm_id = INTERVENTION_ALIAS_MAP.get(action_id, "box_breathing_60s")
+        models = GAUSSIAN_LIKELIHOOD_MODELS[arm_id]
+        current_h = self.shannon_entropy(self.beliefs)
+        prior_vec = np.array([self.beliefs[h] for h in CANONICAL_HYPOTHESES], dtype=float)
         prior_vec = prior_vec / np.sum(prior_vec)
-
+        log_priors = np.log(np.clip(prior_vec, 1e-12, 1.0))
         rng_eig = np.random.default_rng(101)
-        counts = rng_eig.multinomial(n_samples, prior_vec)
-        sampled_z = []
-
-        for idx, hyp in enumerate(HYPOTHESIS_IDS):
+        counts = rng_eig.multinomial(int(np.clip(n_samples, 30, 400)), prior_vec)
+        expected_post_h, total_drawn = 0.0, 0
+        for idx, hyp in enumerate(CANONICAL_HYPOTHESES):
             c = int(counts[idx])
             if c <= 0:
                 continue
-            params = Z_LIKELIHOOD_MATRIX[action_id][hyp]
-            eff_cov = self._effective_z_cov(params["cov"], cohort_id=cid)
-            draws = rng_eig.multivariate_normal(mean=params["mu"], cov=eff_cov, size=c)
-            sampled_z.append(np.atleast_2d(draws))
-
-        z_batch = np.vstack(sampled_z)
-        post_batch = self._compute_posterior_batch(
-            prior_vec, action_id, z_batch, cohort_id=cid
-        )
-
-        clipped = np.clip(post_batch, 1e-12, 1.0)
-        expected_post_entropy = float(np.mean(-np.sum(clipped * np.log2(clipped), axis=1)))
-        return float(max(current_entropy - expected_post_entropy, 0.0))
-
-    def select_next_intervention(
-        self,
-        blocked_actions: Optional[Iterable[str]] = None,
-        cohort_id: str = DEFAULT_COHORT_ID,
-    ) -> Dict[str, Any]:
-        cid = cohort_id or self.cohort_id
-        blocked_set = {a for a in (blocked_actions or []) if a in INTERVENTION_IDS}
-        available = [a for a in INTERVENTION_IDS if a not in blocked_set]
-
-        if not available:
-            raise ValueError(
-                "All micro-interventions are blocked. Unblock at least one intervention to continue."
-            )
-
-        thompson_samples: Dict[str, float] = {}
-        eig_by_action: Dict[str, float] = {}
-        combined_scores: Dict[str, float] = {}
-
-        for a in available:
-            alpha = max(float(self.bandit_alpha[a]), 1e-3)
-            beta = max(float(self.bandit_beta[a]), 1e-3)
-            theta = float(self.rng.beta(alpha, beta))
-            eig = self.expected_information_gain(a, cohort_id=cid)
-            thompson_samples[a] = round(theta, 4)
-            eig_by_action[a] = round(eig, 4)
-            combined_scores[a] = theta * (1.0 + 1.5 * eig)
-
-        selected_action = max(available, key=lambda a: combined_scores[a])
-
-        return {
-            "action": selected_action,
-            "title": INTERVENTIONS[selected_action]["title"],
-            "instructions": INTERVENTIONS[selected_action]["instructions"],
-            "cohort_id": cid,
-            "thompson_sample": thompson_samples[selected_action],
-            "eig_bits": eig_by_action[selected_action],
-            "all_thompson_samples": thompson_samples,
-            "all_eig_bits": eig_by_action,
-            "blocked_actions": sorted(blocked_set),
-        }
-
-    def update_posterior(
-        self,
-        action: str,
-        pre_metrics: Dict[str, float],
-        post_metrics: Dict[str, float],
-        cohort_id: str = DEFAULT_COHORT_ID,
-        pre_window_bounds: Optional[Tuple[str, str]] = None,
-        post_window_bounds: Optional[Tuple[str, str]] = None,
-        eig_bits: Optional[float] = None,
-        thompson_sample: Optional[float] = None,
-    ) -> Dict[str, Any]:
-        if action not in Z_LIKELIHOOD_MATRIX:
-            raise ValueError(f"Unknown intervention action: {action}")
-
-        cid = cohort_id or self.cohort_id
-        self.cohort_id = cid if cid in self.cohorts else DEFAULT_COHORT_ID
-        self.iteration += 1
-
-        prior_snapshot = dict(self.posteriors)
-        entropy_pre = self.shannon_entropy(prior_snapshot)
-
-        z_vec, delta_details = self.compute_cohort_z_deltas(
-            pre_metrics=pre_metrics,
-            post_metrics=post_metrics,
-            cohort_id=self.cohort_id,
-        )
-
-        prior_vec = np.array([prior_snapshot[h] for h in HYPOTHESIS_IDS], dtype=float)
-        post_vec = self._compute_posterior_batch(
-            prior_vec, action, z_vec.reshape(1, 3), cohort_id=self.cohort_id
-        )[0]
-
-        new_posteriors = {h: float(post_vec[i]) for i, h in enumerate(HYPOTHESIS_IDS)}
-        self.posteriors = self.normalize_probs(new_posteriors, floor=1e-4)
-        entropy_post = self.shannon_entropy(self.posteriors)
-
-        max_entropy = math.log2(len(HYPOTHESIS_IDS))
-        info_gain_norm = max(entropy_pre - entropy_post, 0.0) / max_entropy
-        linear_vagal = float(np.clip(z_vec[0] * 0.9 + z_vec[1] * 0.9 - z_vec[2] * 0.8, -30.0, 30.0))
-        vagal_recovery = 1.0 / (1.0 + math.exp(-linear_vagal))
-        reward = float(
-            np.clip(0.55 * min(info_gain_norm * 2.5, 1.0) + 0.45 * vagal_recovery, 0.0, 1.0)
-        )
-
-        self.bandit_alpha[action] += reward
-        self.bandit_beta[action] += (1.0 - reward)
-
-        top_hyp = max(HYPOTHESIS_IDS, key=lambda h: self.posteriors[h])
-        top_prob = self.posteriors[top_hyp]
-        converged = top_prob >= self.convergence_threshold
-
-        now_iso = datetime.now(timezone.utc).isoformat()
-        pre_bounds = pre_window_bounds or (now_iso, now_iso)
-        post_bounds = post_window_bounds or (now_iso, now_iso)
-
-        result = {
-            "iteration": self.iteration,
-            "cohort_id": self.cohort_id,
-            "action": action,
-            "deltas": delta_details,
-            "priors": prior_snapshot,
-            "posteriors": dict(self.posteriors),
-            "entropy_pre": round(entropy_pre, 4),
-            "entropy_post": round(entropy_post, 4),
-            "eig_bits": round(_safe_num(eig_bits, 0.0), 4),
-            "thompson_sample": round(_safe_num(thompson_sample, 0.0), 4),
-            "reward": round(reward, 4),
-            "top_hypothesis": top_hyp,
-            "top_probability": round(top_prob, 4),
-            "converged": converged,
-            "pre_window_bounds": pre_bounds,
-            "post_window_bounds": post_bounds,
-        }
-
-        self._append_convergence_log(pre_metrics, post_metrics, result)
-        return result
+            draws = rng_eig.normal(loc=models[hyp]["mu"], scale=models[hyp]["sigma"], size=(c, 3))
+            for sample in draws:
+                log_joints = np.array([
+                    log_priors[j] + self._gaussian_log_likelihood((float(sample[0]), float(sample[1]), float(sample[2])), models[h_eval]["mu"], models[h_eval]["sigma"])
+                    for j, h_eval in enumerate(CANONICAL_HYPOTHESES)
+                ])
+                unnorm = np.exp(log_joints - float(np.max(log_joints)))
+                post = np.clip(unnorm / np.sum(unnorm), 1e-12, 1.0)
+                expected_post_h += -float(np.sum(post * np.log2(post)))
+                total_drawn += 1
+        return round(float(max(current_h - (expected_post_h / max(total_drawn, 1)), 0.02)), 4)
 
     def update_beliefs(
         self,
-        action: str,
-        pre_metrics: Dict[str, float],
-        post_metrics: Dict[str, float],
+        pre_metrics: Optional[Dict[str, Any]] = None,
+        post_metrics: Optional[Dict[str, Any]] = None,
+        intervention_id: str = "box_breathing_60s",
+        action: Optional[str] = None,
+        cohort_id: str = DEFAULT_COHORT_ID,
         pre_window_bounds: Optional[Tuple[str, str]] = None,
         post_window_bounds: Optional[Tuple[str, str]] = None,
         eig_bits: Optional[float] = None,
         thompson_sample: Optional[float] = None,
-        cohort_id: str = DEFAULT_COHORT_ID,
     ) -> Dict[str, Any]:
-        return self.update_posterior(
-            action=action,
-            pre_metrics=pre_metrics,
-            post_metrics=post_metrics,
-            cohort_id=cohort_id,
-            pre_window_bounds=pre_window_bounds,
-            post_window_bounds=post_window_bounds,
-            eig_bits=eig_bits,
-            thompson_sample=thompson_sample,
+        t0 = time.perf_counter()
+        raw_arm = action if action is not None else intervention_id
+        arm_id = INTERVENTION_ALIAS_MAP.get(raw_arm, "box_breathing_60s")
+        models = GAUSSIAN_LIKELIHOOD_MODELS[arm_id]
+        cid = cohort_id if cohort_id in self.cohorts else self.cohort_id
+        self.cohort_id = cid
+        self.iteration += 1
+
+        pre_m = pre_metrics or {"hr_bpm": 84.0, "rmssd_ms": 25.0, "lf_hf_ratio": 2.1, "mean_rr_ms": 714.0}
+        post_m = post_metrics or {"hr_bpm": 78.0, "rmssd_ms": 34.4, "lf_hf_ratio": 1.24, "mean_rr_ms": 769.2}
+
+        prior_snapshot = dict(self.beliefs)
+        entropy_before = self.shannon_entropy(prior_snapshot)
+        deltas = compute_session_deltas(pre_m, post_m, cohort_id=cid)
+        obs_vec = (float(deltas["delta_hr"]), float(deltas["delta_rmssd"]), float(deltas["delta_lf_hf"]))
+
+        log_joints = {
+            hyp: math.log(max(float(prior_snapshot[hyp]), 1e-9)) + self._gaussian_log_likelihood(obs_vec, models[hyp]["mu"], models[hyp]["sigma"])
+            for hyp in CANONICAL_HYPOTHESES
+        }
+        max_lj = max(log_joints.values())
+        unnorm = {h: math.exp(max(log_joints[h] - max_lj, -500.0)) for h in CANONICAL_HYPOTHESES}
+        denom = sum(unnorm.values())
+        self.beliefs = self.normalize_probs({h: unnorm[h] / denom for h in CANONICAL_HYPOTHESES}, floor=1e-4)
+        entropy_after = self.shannon_entropy(self.beliefs)
+
+        entropy_drop = max(entropy_before - entropy_after, 0.0)
+        rmssd_gain = max(deltas["delta_rmssd"], 0.0) / 12.0
+        reward = float(np.clip(0.55 * min(entropy_drop / 0.45, 1.0) + 0.45 * min(rmssd_gain, 1.0), 0.05, 0.98))
+
+        self.bandit_alpha[arm_id] = round(self.bandit_alpha[arm_id] + reward, 4)
+        self.bandit_beta[arm_id] = round(self.bandit_beta[arm_id] + (1.0 - reward), 4)
+        self.bandit_pulls[arm_id] += 1
+        self.bandit_reward_sum[arm_id] += reward
+        self.total_bandit_pulls += 1
+
+        top_hyp = max(CANONICAL_HYPOTHESES, key=lambda h: self.beliefs[h])
+        top_prob = float(self.beliefs[top_hyp])
+        converged = top_prob >= self.convergence_threshold
+        now_iso = datetime.now(timezone.utc).isoformat()
+        eig_val = eig_bits if eig_bits is not None else self.expected_information_gain(arm_id, cohort_id=cid)
+        ts_val = thompson_sample if thompson_sample is not None else round(self.bandit_alpha[arm_id] / (self.bandit_alpha[arm_id] + self.bandit_beta[arm_id]), 4)
+
+        result = {
+            "iteration": self.iteration, "cohort_id": cid, "intervention_id": arm_id, "action": raw_arm,
+            "deltas": deltas,
+            "priors": {**prior_snapshot, "H1_stress": prior_snapshot[H1_COGNITIVE_OVERLOAD], "H2_fatigue": prior_snapshot[H2_AUTONOMIC_FATIGUE], "H3_somatic": prior_snapshot[H3_OPTIMAL_BASELINE]},
+            "posteriors": self.posteriors, "entropy_pre": round(entropy_before, 4), "entropy_post": round(entropy_after, 4),
+            "entropy_reduction_bits": round(entropy_before - entropy_after, 4),
+            "eig_bits": round(float(eig_val), 4), "thompson_sample": round(float(ts_val), 4),
+            "reward": round(reward, 4), "top_hypothesis": top_hyp, "top_hypothesis_legacy": REVERSE_LEGACY_MAP[top_hyp],
+            "top_probability": round(top_prob, 4), "converged": converged,
+            "pre_window_bounds": pre_window_bounds or (now_iso, now_iso),
+            "post_window_bounds": post_window_bounds or (now_iso, now_iso),
+            "processing_latency_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+        }
+        self._append_convergence_log(pre_m, post_m, result)
+        return result
+
+    def update_posterior(
+        self, action: str, pre_metrics: Dict[str, Any], post_metrics: Dict[str, Any],
+        cohort_id: str = DEFAULT_COHORT_ID, pre_window_bounds: Optional[Tuple[str, str]] = None,
+        post_window_bounds: Optional[Tuple[str, str]] = None, eig_bits: Optional[float] = None,
+        thompson_sample: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        return self.update_beliefs(
+            pre_metrics=pre_metrics, post_metrics=post_metrics, intervention_id=action, action=action,
+            cohort_id=cohort_id, pre_window_bounds=pre_window_bounds, post_window_bounds=post_window_bounds,
+            eig_bits=eig_bits, thompson_sample=thompson_sample,
         )
 
-    def _append_convergence_log(
-        self,
-        pre_metrics: Dict[str, float],
-        post_metrics: Dict[str, float],
-        result: Dict[str, Any],
-    ) -> None:
+    def select_intervention(
+        self, method: str = "thompson", blocked_arms: Optional[Iterable[str]] = None, cohort_id: str = DEFAULT_COHORT_ID
+    ) -> Dict[str, Any]:
+        cid = cohort_id or self.cohort_id
+        canonical_blocked = {INTERVENTION_ALIAS_MAP.get(b, b) for b in (blocked_arms or [])}
+        available = [arm for arm in CANDIDATE_ARMS if arm not in canonical_blocked] or list(CANDIDATE_ARMS.keys())
+        method_clean = (method or "thompson").strip().lower()
+        rankings, scores_by_arm, thompson_by_arm, ucb_by_arm, eig_by_arm = [], {}, {}, {}, {}
+        leading_hyp = max(CANONICAL_HYPOTHESES, key=lambda h: self.beliefs[h])
+
+        for arm in CANDIDATE_ARMS:
+            alpha, beta = max(float(self.bandit_alpha[arm]), 1e-3), max(float(self.bandit_beta[arm]), 1e-3)
+            pulls = max(int(self.bandit_pulls[arm]), 1)
+            mean_reward = float(self.bandit_reward_sum[arm]) / pulls
+            theta = float(self.rng.beta(alpha, beta))
+            ucb = mean_reward + math.sqrt((2.0 * math.log(max(self.total_bandit_pulls, 2))) / pulls)
+            eig = self.expected_information_gain(arm, cohort_id=cid, n_samples=80)
+            target_hyp = CANDIDATE_ARMS[arm]["target_hypothesis"]
+            bonus = 0.18 * self.beliefs[target_hyp] + (0.10 if target_hyp == leading_hyp else 0.0)
+            combined = (ucb * (1.0 + eig) + bonus) if "ucb" in method_clean else (theta * (1.0 + 1.4 * eig) + bonus)
+            is_blocked = arm in canonical_blocked
+            thompson_by_arm[arm], ucb_by_arm[arm], eig_by_arm[arm] = round(theta, 4), round(ucb, 4), round(eig, 4)
+            scores_by_arm[arm] = -1.0 if is_blocked else round(combined, 4)
+            rankings.append({
+                "arm_id": arm, "title": CANDIDATE_ARMS[arm]["title"], "instructions": CANDIDATE_ARMS[arm]["instructions"],
+                "target_hypothesis": target_hyp, "alpha": round(alpha, 3), "beta": round(beta, 3), "pulls": pulls,
+                "thompson_sample": round(theta, 4), "ucb1_score": round(ucb, 4), "eig_bits": round(eig, 4),
+                "combined_score": round(combined, 4), "blocked": is_blocked,
+            })
+
+        selected_arm = max(available, key=lambda a: scores_by_arm[a])
+        self.last_selected_arm = selected_arm
+        rankings.sort(key=lambda r: (not r["blocked"], r["combined_score"]), reverse=True)
+        for r in rankings:
+            r["selected"] = r["arm_id"] == selected_arm
+
+        return {
+            "intervention_id": selected_arm, "action": selected_arm,
+            "method": "ucb1" if "ucb" in method_clean else "thompson",
+            "title": CANDIDATE_ARMS[selected_arm]["title"], "instructions": CANDIDATE_ARMS[selected_arm]["instructions"],
+            "cohort_id": cid, "thompson_sample": thompson_by_arm[selected_arm], "ucb1_score": ucb_by_arm[selected_arm],
+            "eig_bits": eig_by_arm[selected_arm], "all_thompson_samples": thompson_by_arm,
+            "all_ucb1_scores": ucb_by_arm, "all_eig_bits": eig_by_arm, "rankings": rankings,
+            "blocked_actions": sorted(canonical_blocked),
+        }
+
+    def select_next_intervention(
+        self, blocked_actions: Optional[Iterable[str]] = None, cohort_id: str = DEFAULT_COHORT_ID, method: str = "thompson"
+    ) -> Dict[str, Any]:
+        return self.select_intervention(method=method, blocked_arms=blocked_actions, cohort_id=cohort_id)
+
+    def _append_convergence_log(self, pre_metrics: Dict[str, Any], post_metrics: Dict[str, Any], result: Dict[str, Any]) -> None:
+        if not self.log_path:
+            return
         log_dir = os.path.dirname(self.log_path)
         if log_dir:
             os.makedirs(log_dir, exist_ok=True)
-
-        row_df = pd.DataFrame(
-            [
-                {
-                    "logged_at_utc": sanitize_csv_field(datetime.now(timezone.utc).isoformat()),
-                    "iteration": int(result["iteration"]),
-                    "cohort_id": sanitize_csv_field(result["cohort_id"]),
-                    "action": sanitize_csv_field(result["action"]),
-                    "pre_window_start": sanitize_csv_field(result["pre_window_bounds"][0]),
-                    "pre_window_end": sanitize_csv_field(result["pre_window_bounds"][1]),
-                    "post_window_start": sanitize_csv_field(result["post_window_bounds"][0]),
-                    "post_window_end": sanitize_csv_field(result["post_window_bounds"][1]),
-                    "pre_Mean_IBI": _safe_num(pre_metrics.get("Mean_IBI"), 0.0),
-                    "pre_HRV_RMSSD": _safe_num(pre_metrics.get("HRV_RMSSD"), 0.0),
-                    "pre_HRV_SDNN": _safe_num(pre_metrics.get("HRV_SDNN"), 0.0),
-                    "pre_HRV_LFHF": _safe_num(pre_metrics.get("HRV_LFHF"), 0.0),
-                    "post_Mean_IBI": _safe_num(post_metrics.get("Mean_IBI"), 0.0),
-                    "post_HRV_RMSSD": _safe_num(post_metrics.get("HRV_RMSSD"), 0.0),
-                    "post_HRV_SDNN": _safe_num(post_metrics.get("HRV_SDNN"), 0.0),
-                    "post_HRV_LFHF": _safe_num(post_metrics.get("HRV_LFHF"), 0.0),
-                    "delta_ibi": result["deltas"]["delta_ibi"],
-                    "delta_rmssd": result["deltas"]["delta_rmssd"],
-                    "delta_lfhf": result["deltas"]["delta_lfhf"],
-                    "delta_z_ibi": result["deltas"]["delta_z_ibi"],
-                    "delta_z_rmssd": result["deltas"]["delta_z_rmssd"],
-                    "delta_z_lfhf": result["deltas"]["delta_z_lfhf"],
-                    "prior_H1_stress": round(result["priors"]["H1_stress"], 6),
-                    "prior_H2_fatigue": round(result["priors"]["H2_fatigue"], 6),
-                    "prior_H3_somatic": round(result["priors"]["H3_somatic"], 6),
-                    "posterior_H1_stress": round(result["posteriors"]["H1_stress"], 6),
-                    "posterior_H2_fatigue": round(result["posteriors"]["H2_fatigue"], 6),
-                    "posterior_H3_somatic": round(result["posteriors"]["H3_somatic"], 6),
-                    "entropy_pre": result["entropy_pre"],
-                    "entropy_post": result["entropy_post"],
-                    "eig_bits": result["eig_bits"],
-                    "thompson_sample": result["thompson_sample"],
-                    "reward": result["reward"],
-                    "top_hypothesis": sanitize_csv_field(result["top_hypothesis"]),
-                    "converged": bool(result["converged"]),
-                }
-            ]
-        )
-
-        with _CSV_LOCK:
-            if os.path.exists(self.log_path) and os.path.getsize(self.log_path) > 0:
-                try:
-                    existing_df = pd.read_csv(self.log_path)
-                    combined_df = pd.concat([existing_df, row_df], ignore_index=True)
-                    combined_df.to_csv(self.log_path, index=False)
-                    return
-                except Exception:
-                    pass
-            row_df.to_csv(self.log_path, index=False)
+        d = result["deltas"]
+        row = {
+            "logged_at_utc": sanitize_csv_cell(datetime.now(timezone.utc).isoformat()),
+            "iteration": int(result["iteration"]), "cohort_id": sanitize_csv_cell(result["cohort_id"]),
+            "action": sanitize_csv_cell(result["intervention_id"]),
+            "pre_hr_bpm": pre_metrics.get("hr_bpm", pre_metrics.get("HR", 0.0)),
+            "post_hr_bpm": post_metrics.get("hr_bpm", post_metrics.get("HR", 0.0)),
+            "pre_HRV_RMSSD": pre_metrics.get("rmssd_ms", pre_metrics.get("HRV_RMSSD", 0.0)),
+            "post_HRV_RMSSD": post_metrics.get("rmssd_ms", post_metrics.get("HRV_RMSSD", 0.0)),
+            "delta_hr": d["delta_hr"], "delta_ibi": d["delta_ibi"], "delta_rmssd": d["delta_rmssd"], "delta_lfhf": d["delta_lf_hf"],
+            "delta_z_rmssd": d["delta_z_rmssd"],
+            "posterior_H1_COGNITIVE_OVERLOAD": round(result["posteriors"][H1_COGNITIVE_OVERLOAD], 6),
+            "posterior_H2_AUTONOMIC_FATIGUE": round(result["posteriors"][H2_AUTONOMIC_FATIGUE], 6),
+            "posterior_H3_OPTIMAL_BASELINE": round(result["posteriors"][H3_OPTIMAL_BASELINE], 6),
+            "entropy_pre": result["entropy_pre"], "entropy_post": result["entropy_post"],
+            "eig_bits": result["eig_bits"], "thompson_sample": result["thompson_sample"],
+            "top_hypothesis": sanitize_csv_cell(result["top_hypothesis"]), "converged": bool(result["converged"]),
+        }
+        with _CONV_LOG_LOCK:
+            exists = os.path.exists(self.log_path) and os.path.getsize(self.log_path) > 0
+            with open(self.log_path, mode="a", newline="", encoding="utf-8") as f:
+                w = csv.DictWriter(f, fieldnames=list(row.keys()))
+                if not exists:
+                    w.writeheader()
+                w.writerow(row)

@@ -1,279 +1,190 @@
+﻿"""
+agent.py — Autonomous Closed-Loop Conversational Agent with multi-turn deque(maxlen=20) memory.
+"""
 from __future__ import annotations
+import math, os, re
+from collections import deque
+from datetime import datetime, timezone
+from typing import Any, Deque, Dict, List, Optional, Tuple
+from urllib.parse import urlparse
+from bayes_engine import (
+    CANDIDATE_ARMS, CANONICAL_HYPOTHESES, H1_COGNITIVE_OVERLOAD, H2_AUTONOMIC_FATIGUE,
+    H3_OPTIMAL_BASELINE, HYPOTHESES, INTERVENTION_ALIAS_MAP, BayesianBiometricEngine,
+)
 
-import json
-import os
-import re
-from typing import Any, Dict, List, Optional
+MAX_USER_INPUT_CHARS = 1000
 
-from bayes_engine import HYPOTHESES, HYPOTHESIS_IDS, INTERVENTIONS, INTERVENTION_IDS
-
-try:
-    from openai import OpenAI  # type: ignore
-
-    HAS_OPENAI = True
-except Exception:
-    OpenAI = None
-    HAS_OPENAI = False
-
-
-SYMPTOM_KEYWORDS: Dict[str, List[str]] = {
-    "H1_stress": [
-        "stress", "stressed", "anxious", "anxiety", "panic", "heart racing",
-        "racing", "palpitation", "deadline", "overwhelmed", "tense", "nervous",
-        "adrenaline", "tight chest", "chest tight", "jittery", "pitch", "meeting",
+INTAKE_KEYWORDS: Dict[str, List[str]] = {
+    H1_COGNITIVE_OVERLOAD: [
+        "overload", "wired", "stressed", "stress", "anxious", "anxiety", "racing",
+        "debugging", "coding", "deadline", "overwhelmed", "tense", "focus", "screen",
+        "eyes ache", "eye strain", "headache", "meeting",
     ],
-    "H2_fatigue": [
-        "tired", "fatigue", "fatigued", "exhausted", "brain fog", "foggy",
-        "sleepy", "drowsy", "screen", "burnout", "unfocused", "drained",
-        "eyes hurt", "eye strain", "heavy eyes", "sluggish", "mentally fried",
+    H2_AUTONOMIC_FATIGUE: [
+        "drained", "exhausted", "fatigue", "fatigued", "tired", "burnout", "sleepy",
+        "drowsy", "depleted", "sluggish", "heavy", "no energy", "poor sleep", "worn out",
     ],
-    "H3_somatic": [
-        "dehydrated", "thirsty", "water", "headache", "dizzy", "lightheaded",
-        "stiff", "neck", "back pain", "posture", "slouching", "cramps",
-        "sore", "dry mouth", "sitting all day", "tension headache",
-    ],
+    H3_OPTIMAL_BASELINE: ["good", "calm", "relaxed", "rested", "steady", "fine", "normal", "balanced"],
 }
 
-BLOCK_PATTERNS: Dict[str, List[str]] = {
-    "A1_breathing": [
-        r"\bno breath", r"\bcan'?t breath", r"\bdon'?t.*breath", r"\bskip.*breath",
-        r"\bhate.*breath", r"\bbreath.*dizzy", r"\bno resonance", r"\bno paced breathing",
-    ],
-    "A2_sensory_rest": [
-        r"\bcan'?t close.*eye", r"\bno eyes[- ]?closed", r"\bdon'?t.*close.*eye",
-        r"\bkeep.*eyes open", r"\bdriving\b", r"\bpresenting\b", r"\bskip.*sensory",
-        r"\bno sensory", r"\bwatching\b",
-    ],
-    "A3_hydration_stretch": [
-        r"\bcan'?t stand", r"\bcannot stand", r"\bno standing", r"\bstay seated",
-        r"\bno water", r"\bjust drank", r"\bdon'?t.*water", r"\bskip.*stretch",
-        r"\bno stretch", r"\bcan'?t stretch", r"\bno posture", r"\bin a meeting\b",
-    ],
+ARM_BLOCK_PATTERNS: Dict[str, List[str]] = {
+    "box_breathing_60s": [r"\bno breath", r"\bcan'?t.*breath", r"\bdon'?t.*breath", r"\bskip.*breath", r"\bno box"],
+    "breathing_478_60s": [r"\bno breath", r"\bcan'?t.*breath", r"\bdon'?t.*breath", r"\bskip.*breath", r"\bno 4-7-8"],
+    "visual_decompression_60s": [r"\bcan'?t close.*eye", r"\bno eyes", r"\bkeep.*eyes open", r"\bskip.*visual"],
+    "active_rest_60s": [r"\bcan'?t stand", r"\bcannot stand", r"\bno standing", r"\bstay seated", r"\bno stretch"],
 }
 
-UNBLOCK_PATTERNS: Dict[str, List[str]] = {
-    "A1_breathing": [r"\bbreathing is fine", r"\bcan do breathing", r"\bunblock breathing"],
-    "A2_sensory_rest": [r"\bcan close.*eye", r"\bsensory rest is fine", r"\bunblock sensory"],
-    "A3_hydration_stretch": [r"\bcan stand", r"\bhave water", r"\bcan stretch", r"\bunblock stretch"],
-}
+CLARIFICATION_PATTERNS: List[str] = [r"\bwhy\b", r"\bhow does\b", r"\bexplain\b", r"\breason\b", r"\bwhy did you pick\b"]
+GENERIC_PUSHBACK_PATTERNS: List[str] = [r"\bgive me something else\b", r"\banother one\b", r"\bdifferent\b", r"\bswitch\b"]
 
+def sanitize_user_message(text: str) -> str:
+    raw = str(text or "")[:MAX_USER_INPUT_CHARS]
+    return "".join(ch for ch in raw if ch.isprintable() or ch in ("\n", "\t")).strip()
 
 class ConversationalAgent:
-    """OpenAI-compatible intake & constraint handler with offline fallback."""
-
-    def __init__(
-        self,
-        api_key: Optional[str] = None,
-        base_url: Optional[str] = None,
-        model: str = "gpt-4o-mini",
-    ) -> None:
-        self.api_key = (api_key or os.getenv("OPENAI_API_KEY", "")).strip()
-        self.base_url = (base_url or os.getenv("OPENAI_BASE_URL", "")).strip() or None
-        self.model = model
-        self.client = self._build_client()
-
-    def _build_client(self) -> Any:
-        if not (HAS_OPENAI and self.api_key and OpenAI is not None):
-            return None
-        kwargs: Dict[str, Any] = {"api_key": self.api_key}
-        if self.base_url:
-            kwargs["base_url"] = self.base_url
-        return OpenAI(**kwargs)
-
-    def update_credentials(
-        self,
-        api_key: str,
-        base_url: Optional[str] = None,
-        model: Optional[str] = None,
-    ) -> None:
-        """Dynamically configure OpenAI-compatible credentials from the UI."""
-        self.api_key = (api_key or "").strip()
-        if base_url is not None:
-            self.base_url = base_url.strip() or None
-        if model:
-            self.model = model.strip()
-        self.client = self._build_client()
+    def __init__(self, api_key: Optional[str] = None, base_url: Optional[str] = None, model: Optional[str] = None) -> None:
+        self.api_key = (api_key or os.getenv("OPENAI_API_KEY", "") or os.getenv("GEMINI_API_KEY", "")).strip()
+        self.base_url = base_url
+        self.model = (model or "gpt-4o-mini").strip()
+        self.memory: Deque[Dict[str, Any]] = deque(maxlen=20)
+        self.blocked_arms: List[str] = []
+        self.last_prescribed_arm: Optional[str] = None
 
     @property
     def is_llm_active(self) -> bool:
-        return self.client is not None
+        return bool(self.api_key)
+
+    def update_credentials(self, api_key: str, base_url: Optional[str] = None, model: Optional[str] = None) -> None:
+        self.api_key = (api_key or "").strip()
+        if base_url:
+            self.base_url = base_url
 
     @staticmethod
-    def _normalize_priors(raw_priors: Dict[str, Any]) -> Dict[str, float]:
-        """Validate and normalize initial priors to sum cleanly to 1.0."""
-        cleaned: Dict[str, float] = {}
-        for h in HYPOTHESIS_IDS:
-            try:
-                val = float(raw_priors.get(h, 1.0 / len(HYPOTHESIS_IDS)))
-            except (TypeError, ValueError):
-                val = 1.0 / len(HYPOTHESIS_IDS)
-            cleaned[h] = max(val, 0.05)
-
-        total = sum(cleaned.values())
-        normalized = {h: round(cleaned[h] / total, 4) for h in HYPOTHESIS_IDS}
-        # Adjust rounding residual on largest key so sum is exact 1.0
-        residual = round(1.0 - sum(normalized.values()), 4)
-        max_k = max(HYPOTHESIS_IDS, key=lambda h: normalized[h])
-        normalized[max_k] = round(normalized[max_k] + residual, 4)
-        return normalized
-
-    def _deterministic_analyze(
-        self,
-        user_text: str,
-        current_priors: Dict[str, float],
-        blocked_actions: List[str],
-        has_started_loop: bool,
-    ) -> Dict[str, Any]:
-        """Deterministic offline keyword & regex fallback."""
-        text = user_text.lower().strip()
-
-        newly_blocked: List[str] = []
-        unblocked: List[str] = []
-
-        for action_id, patterns in BLOCK_PATTERNS.items():
-            if any(re.search(pat, text) for pat in patterns):
-                if action_id not in blocked_actions:
-                    newly_blocked.append(action_id)
-
-        for action_id, patterns in UNBLOCK_PATTERNS.items():
-            if any(re.search(pat, text) for pat in patterns):
-                if action_id in blocked_actions and action_id not in newly_blocked:
-                    unblocked.append(action_id)
-
-        priors = dict(current_priors)
-        matched_symptoms = False
-
-        if not has_started_loop:
-            scores = {h: 0.25 for h in HYPOTHESIS_IDS}
-            for hyp_id, keywords in SYMPTOM_KEYWORDS.items():
-                for kw in keywords:
-                    if kw in text:
-                        scores[hyp_id] += 1.0
-                        matched_symptoms = True
-            if matched_symptoms:
-                priors = self._normalize_priors(scores)
-
-        reply_parts: List[str] = []
-        if newly_blocked:
-            names = ", ".join(INTERVENTIONS[a]["title"] for a in newly_blocked)
-            reply_parts.append(
-                f"Constraint registered — I've excluded **{names}** from the Thompson Sampling action space."
-            )
-        if unblocked:
-            names = ", ".join(INTERVENTIONS[a]["title"] for a in unblocked)
-            reply_parts.append(f"Re-enabled **{names}** as an eligible micro-intervention.")
-
-        if not has_started_loop and matched_symptoms:
-            top_h = max(HYPOTHESIS_IDS, key=lambda h: priors[h])
-            reply_parts.append(
-                f"Initial Bayesian prior set with highest weight on **{HYPOTHESES[top_h]}** "
-                f"({priors[top_h] * 100:.0f}%). Capture your sliding-window baseline or start the "
-                "autonomous closed loop when ready."
-            )
-        elif not reply_parts:
-            if has_started_loop:
-                reply_parts.append(
-                    "Constraints updated. The Bayesian controller will automatically factor this into "
-                    "the next intervention selection."
-                )
-            else:
-                reply_parts.append(
-                    "Tell me how you feel physically or mentally (e.g., racing heart, screen fatigue, "
-                    "dehydration) and any constraints (e.g., can't stand up), then capture your baseline."
-                )
-
+    def _normalize_priors(raw: Dict[str, Any]) -> Dict[str, float]:
+        scores = {h: max(float(raw.get(h, 1.0 / 3.0)), 0.04) for h in CANONICAL_HYPOTHESES}
+        tot = sum(scores.values())
+        norm = {h: round(scores[h] / tot, 4) for h in CANONICAL_HYPOTHESES}
+        res = round(1.0 - sum(norm.values()), 4)
+        top_k = max(CANONICAL_HYPOTHESES, key=lambda k: norm[k])
+        norm[top_k] = round(norm[top_k] + res, 4)
         return {
-            "reply": " ".join(reply_parts),
-            "priors": priors,
-            "newly_blocked": newly_blocked,
-            "unblocked": unblocked,
-            "mode": "deterministic_fallback",
+            **norm,
+            "H1_stress": norm[H1_COGNITIVE_OVERLOAD],
+            "H2_fatigue": norm[H2_AUTONOMIC_FATIGUE],
+            "H3_somatic": norm[H3_OPTIMAL_BASELINE],
         }
 
-    def analyze_message(
-        self,
-        user_text: str,
-        current_priors: Dict[str, float],
-        blocked_actions: List[str],
-        has_started_loop: bool = False,
-    ) -> Dict[str, Any]:
-        """
-        Parse user intake and constraints via OpenAI-compatible JSON output,
-        falling back cleanly to deterministic parsing if offline.
-        """
-        if not self.client:
-            return self._deterministic_analyze(
-                user_text, current_priors, blocked_actions, has_started_loop
-            )
+    def map_subjective_to_priors(self, user_text: str) -> Tuple[Dict[str, float], bool]:
+        text = sanitize_user_message(user_text).lower()
+        scores = {H1_COGNITIVE_OVERLOAD: 0.20, H2_AUTONOMIC_FATIGUE: 0.20, H3_OPTIMAL_BASELINE: 0.12}
+        matched = False
+        for hyp, kw_list in INTAKE_KEYWORDS.items():
+            for kw in kw_list:
+                if kw in text:
+                    scores[hyp] += 0.45
+                    matched = True
+        return self._normalize_priors(scores), matched
 
-        system_prompt = (
-            "You are AuraLoop's biometric intake & constraint parser. "
-            "Your ONLY responsibilities are:\n"
-            "1) Map user symptom descriptions into initial prior probabilities over:\n"
-            "   - H1_stress: Acute Sympathetic Overdrive\n"
-            "   - H2_fatigue: Cognitive / Mental Fatigue\n"
-            "   - H3_somatic: Somatic Load / Dehydration\n"
-            "   Return valid floats >= 0.05 summing to 1.0. If has_started_loop is true, "
-            "   keep current_priors unchanged because biometric Bayes updates are active.\n"
-            "2) Detect user pushback or constraints that block/unblock:\n"
-            "   - A1_breathing (60s Paced Resonance Breathing)\n"
-            "   - A2_sensory_rest (60s Eyes-Closed Sensory Offload)\n"
-            "   - A3_hydration_stretch (60s Hydration + Posture Reset)\n"
-            "3) Return a concise, empathetic 1-2 sentence response.\n"
-            "NEVER compute or guess post-intervention posteriors.\n"
-            "Output valid JSON strictly matching:\n"
-            '{"priors": {"H1_stress": float, "H2_fatigue": float, "H3_somatic": float}, '
-            '"newly_blocked": [str], "unblocked": [str], "reply": str}'
+    def _detect_pushback_and_clarification(self, user_text: str, current_arm: Optional[str]) -> Tuple[List[str], bool]:
+        text = sanitize_user_message(user_text).lower()
+        newly_blocked: List[str] = []
+        for arm_id, patterns in ARM_BLOCK_PATTERNS.items():
+            if any(re.search(pat, text) for pat in patterns) and arm_id not in newly_blocked:
+                newly_blocked.append(arm_id)
+        if any(re.search(pat, text) for pat in GENERIC_PUSHBACK_PATTERNS):
+            target = INTERVENTION_ALIAS_MAP.get(current_arm or "", current_arm or "box_breathing_60s")
+            if target in CANDIDATE_ARMS and target not in newly_blocked:
+                newly_blocked.append(target)
+        is_clarification = any(re.search(pat, text) for pat in CLARIFICATION_PATTERNS)
+        return newly_blocked, is_clarification
+
+    def handle_turn(self, user_text: str, engine: BayesianBiometricEngine, bandit_method: str = "thompson") -> Dict[str, Any]:
+        safe_text = sanitize_user_message(user_text)
+        self.memory.append({"role": "user", "text": safe_text, "timestamp": datetime.now(timezone.utc).isoformat()})
+        newly_blocked, is_clarification = self._detect_pushback_and_clarification(
+            safe_text, current_arm=self.last_prescribed_arm or engine.last_selected_arm
         )
+        for arm in newly_blocked:
+            if arm not in self.blocked_arms:
+                self.blocked_arms.append(arm)
+        if len(self.blocked_arms) >= len(CANDIDATE_ARMS):
+            self.blocked_arms = self.blocked_arms[-2:]
 
-        user_payload = json.dumps(
-            {
-                "message": user_text,
-                "current_priors": current_priors,
-                "currently_blocked": blocked_actions,
-                "has_started_loop": has_started_loop,
-            }
-        )
+        priors_updated = False
+        if engine.iteration == 0 and not newly_blocked and not is_clarification:
+            mapped_priors, matched = self.map_subjective_to_priors(safe_text)
+            if matched or len(self.memory) <= 2:
+                engine.set_priors(mapped_priors)
+                priors_updated = True
 
-        try:
-            resp = self.client.chat.completions.create(
-                model=self.model,
-                temperature=0.2,
-                response_format={"type": "json_object"},
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_payload},
-                ],
-                timeout=10.0,
+        selection = engine.select_intervention(method=bandit_method, blocked_arms=self.blocked_arms)
+        self.last_prescribed_arm = selection["intervention_id"]
+        lead_hyp = max(CANONICAL_HYPOTHESES, key=lambda h: engine.beliefs[h])
+        lead_prob = engine.beliefs[lead_hyp] * 100.0
+        entropy_now = engine.shannon_entropy(engine.beliefs)
+
+        if newly_blocked:
+            b_names = ", ".join(CANDIDATE_ARMS[a]["title"] for a in newly_blocked if a in CANDIDATE_ARMS)
+            reply = (
+                f"Constraint noted — excluded {b_names}. Re-querying the Multi-Armed Bandit ({selection['method'].upper()}), "
+                f"the next optimal protocol is {selection['title']} (EIG: {selection['eig_bits']:.3f} bits). {selection['instructions']}"
             )
-            content = resp.choices[0].message.content or "{}"
-            parsed = json.loads(content)
-
-            priors = (
-                dict(current_priors)
-                if has_started_loop
-                else self._normalize_priors(parsed.get("priors", current_priors))
+            intent = "pushback_reroute"
+        elif is_clarification:
+            reply = (
+                f"Current posterior ranks {HYPOTHESES[lead_hyp]} highest at {lead_prob:.1f}% (Entropy: {entropy_now:.3f} bits). "
+                f"The bandit selected {selection['title']} to maximize expected entropy reduction ({selection['eig_bits']:.3f} bits)."
             )
-            newly_blocked = [
-                a
-                for a in parsed.get("newly_blocked", [])
-                if a in INTERVENTION_IDS and a not in blocked_actions
-            ]
-            unblocked = [
-                a
-                for a in parsed.get("unblocked", [])
-                if a in INTERVENTION_IDS and a in blocked_actions and a not in newly_blocked
-            ]
-            reply = str(parsed.get("reply", "Intake updated.")).strip()
-
-            return {
-                "reply": reply,
-                "priors": priors,
-                "newly_blocked": newly_blocked,
-                "unblocked": unblocked,
-                "mode": "openai",
-            }
-        except Exception:
-            return self._deterministic_analyze(
-                user_text, current_priors, blocked_actions, has_started_loop
+            intent = "clarification"
+        else:
+            reply = (
+                f"Mapped intake to Bayesian priors: {HYPOTHESES[lead_hyp]} leads at {lead_prob:.1f}% (Entropy: {entropy_now:.3f} bits). "
+                f"Prescribing {selection['title']} (EIG: {selection['eig_bits']:.3f} bits). {selection['instructions']}"
             )
+            intent = "intake_prescription"
+
+        self.memory.append({"role": "agent", "text": reply, "intent": intent, "prescribed_arm": selection["intervention_id"]})
+        legacy_map = {
+            "breathing_478_60s": "A1_breathing", "visual_decompression_60s": "A2_sensory_rest",
+            "active_rest_60s": "A3_hydration_stretch", "box_breathing_60s": "A4_box_breathing",
+        }
+        return {
+            "reply": reply, "intent": intent, "priors": engine.posteriors, "priors_updated": priors_updated,
+            "prescribed_intervention": selection,
+            "newly_blocked": newly_blocked + [legacy_map.get(a, a) for a in newly_blocked],
+            "blocked_arms": list(self.blocked_arms), "memory_turns": len(self.memory), "mode": "deterministic_local",
+        }
+
+    def summarize_loop_update(self, update_result: Dict[str, Any], engine: BayesianBiometricEngine, bandit_method: str = "thompson") -> Dict[str, Any]:
+        d = update_result["deltas"]
+        top_hyp = update_result["top_hypothesis"]
+        top_prob = update_result["top_probability"] * 100.0
+        converged = update_result["converged"]
+        arm_title = CANDIDATE_ARMS.get(update_result["intervention_id"], CANDIDATE_ARMS["box_breathing_60s"])["title"]
+
+        if converged:
+            reply = (
+                f"Loop {update_result['iteration']} complete ({arm_title}). Deltas: HR {d['delta_hr']:+.1f} BPM, "
+                f"RMSSD {d['delta_rmssd']:+.1f} ms, LF/HF {d['delta_lf_hf']:+.2f}. Entropy dropped to "
+                f"{update_result['entropy_post']:.3f} bits. Root-cause convergence reached: {HYPOTHESES[top_hyp]} at {top_prob:.1f}%."
+            )
+            next_rx = None
+        else:
+            next_rx = engine.select_intervention(method=bandit_method, blocked_arms=self.blocked_arms)
+            self.last_prescribed_arm = next_rx["intervention_id"]
+            reply = (
+                f"Loop {update_result['iteration']} complete ({arm_title}). {HYPOTHESES[top_hyp]} shifted to {top_prob:.1f}% "
+                f"(Entropy: {update_result['entropy_post']:.3f} bits). Prescribing Loop {update_result['iteration'] + 1}: "
+                f"{next_rx['title']} (EIG: {next_rx['eig_bits']:.3f} bits)."
+            )
+        self.memory.append({"role": "agent", "text": reply, "intent": "convergence" if converged else "revision"})
+        return {"reply": reply, "converged": converged, "top_hypothesis": top_hyp, "top_probability": update_result["top_probability"], "next_prescription": next_rx}
+
+    def analyze_message(self, user_text: str, current_priors: Dict[str, float], blocked_actions: List[str], has_started_loop: bool = False) -> Dict[str, Any]:
+        temp_engine = BayesianBiometricEngine()
+        temp_engine.set_priors(current_priors)
+        if has_started_loop:
+            temp_engine.iteration = 1
+        self.blocked_arms = [INTERVENTION_ALIAS_MAP.get(a, a) for a in blocked_actions]
+        out = self.handle_turn(user_text=user_text, engine=temp_engine)
+        return {"reply": out["reply"], "priors": out["priors"], "newly_blocked": out["newly_blocked"], "unblocked": [], "mode": out["mode"]}
