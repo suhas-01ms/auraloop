@@ -1,3 +1,5 @@
 logged_at_utc,iteration,cohort_id,action,pre_hr_bpm,post_hr_bpm,pre_HRV_RMSSD,post_HRV_RMSSD,delta_hr,delta_ibi,delta_rmssd,delta_lfhf,delta_z_rmssd,posterior_H1_COGNITIVE_OVERLOAD,posterior_H2_AUTONOMIC_FATIGUE,posterior_H3_OPTIMAL_BASELINE,entropy_pre,entropy_post,eig_bits,thompson_sample,top_hypothesis,converged
 2026-11-28T15:09:10.821433+00:00,1,south_indian_overall,box_breathing_60s,85.1,79.24,12.51,18.58,-5.86,50.92,6.07,-0.6148,0.2175,0.438979,0.547311,0.01371,1.2346,1.0822,0.4107,0.5364,H2_AUTONOMIC_FATIGUE,False
 2026-11-28T15:09:10.844309+00:00,2,south_indian_overall,breathing_478_60s,79.24,72.14,18.58,25.52,-7.1,79.91,6.94,0.0,0.2487,0.769065,0.222372,0.008563,1.0822,0.8325,0.3789,0.5701,H1_COGNITIVE_OVERLOAD,False
+2026-11-28T17:27:42.668159+00:00,1,visual_decompression_60s,75.8,74.21,1.59,-9.21,97.95,-9.21,100.0,97.9,5.4,6.2,95.0,13.19,5.0,7.8,0.01039,0.98951,0.0001,1.116,0.0849,0.0001,0.0105,H2_AUTONOMIC_FATIGUE_DEPLETION,True
+2026-11-28T17:27:42.670295+00:00,2,paced_breathing_478_60s,75.11,74.21,0.9,-9.38,97.85,-9.38,100.0,97.9,2.8,8.5,98.0,13.24,5.0,9.1,0.9743,0.0256,0.0001,0.0849,0.1733,0.0004,0.026,H1_ACUTE_SYMPATHETIC_STRESS,True
