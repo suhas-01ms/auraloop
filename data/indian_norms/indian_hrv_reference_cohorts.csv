@@ -1,0 +1,6 @@
+﻿cohort_id,region,sample_size,sex,age_range,mean_ibi_ms,std_ibi_ms,mean_hr_bpm,rmssd_ms,std_rmssd_ms,lf_nu,hf_nu,lf_hf_ratio,std_lf_hf
+south_indian_overall,South India (AIIMS Bibinagar),249,All,18-80,783.32,121.15,78.69,33.21,27.91,45.90,45.61,1.35,1.71
+south_indian_male,South India (AIIMS Bibinagar),130,Male,18-80,804.00,127.00,77.00,32.00,30.00,48.32,42.58,1.48,1.78
+south_indian_female,South India (AIIMS Bibinagar),119,Female,18-80,761.00,110.00,81.00,34.00,26.00,43.48,48.64,1.21,1.64
+central_indian_male_non_athlete,Central India (MGIMS Sevagram),50,Male,17-40,795.00,115.00,75.50,42.50,18.00,34.31,57.71,0.87,1.26
+central_indian_female_non_athlete,Central India (MGIMS Sevagram),70,Female,17-40,775.00,108.00,77.40,46.80,19.00,31.28,59.26,0.71,1.10
