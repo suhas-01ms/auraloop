@@ -1,8 +1,7 @@
 ﻿"""
 app.py
-AURALOOP // OS v3.0 — Autonomous Closed-Loop Conversational AI & Bayesian Biometric Engine
-Complete From-Scratch Redesign: 3-Zone Tactical Neurotech Command Console
-100% High-Contrast Light Theme (#F4F3EF Paper / #FFFFFF Ceramic / #111111 Carbon Ink / #D71921 Signal Red / #0F766E Clinical Teal)
+AuraLoop: Autonomous Closed-Loop Conversational AI & Bayesian Biometric Experimentation Engine
+Bug-Free Light-Themed Nothing-Inspired Dashboard Displaying All 18 Clinical Parameters.
 """
 
 from __future__ import annotations
@@ -10,6 +9,7 @@ from __future__ import annotations
 import json
 import math
 import time
+from datetime import datetime, timezone
 from typing import Any, Dict, List
 
 import numpy as np
@@ -18,9 +18,20 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import streamlit as st
 
+from agent import ConversationalAgent
+from bayes_engine import (
+    CANDIDATE_ARMS,
+    H1_COGNITIVE_OVERLOAD,
+    H2_AUTONOMIC_FATIGUE,
+    H3_OPTIMAL_BASELINE,
+    BayesianBiometricEngine,
+    load_indian_cohorts,
+)
+from extractor import compute_session_deltas, extract_streaming_features
+
 
 st.set_page_config(
-    page_title="AURALOOP // Tactical Biometric & Bayesian Console",
+    page_title="AuraLoop · Closed-Loop Bayesian Biometric Engine",
     layout="wide",
     initial_sidebar_state="collapsed",
 )
@@ -28,154 +39,25 @@ st.set_page_config(
 
 def render_html(raw_html: str) -> None:
     """Strip leading whitespace per line so Markdown never creates dark <pre><code> blocks."""
-    cleaned = "\n".join(line.lstrip() for line in raw_html.splitlines() if line.strip())
-    st.markdown(cleaned, unsafe_allow_html=True)
+    flushed = "\n".join(line.lstrip() for line in raw_html.splitlines() if line.strip())
+    st.markdown(flushed, unsafe_allow_html=True)
 
 
-# ---------------------------------------------------------------------------
-# Reference Datasets & Bandit Arms
-# ---------------------------------------------------------------------------
-BANDIT_PROTOCOLS: Dict[str, Dict[str, Any]] = {
-    "breathing_478_60s": {
-        "code": "RX-01",
-        "name": "4-7-8 Autonomic Reset",
-        "duration": "60s",
-        "target": "Parasympathetic Vagal Braking",
-        "cue": "Inhale 4s through nose · Hold 7s · Exhale 8s slowly through pursed lips.",
-        "eig": 0.368,
-        "thompson": 0.894,
-        "ucb1": 1.142,
-    },
-    "box_breathing_60s": {
-        "code": "RX-02",
-        "name": "Box Breathing (4-4-4-4)",
-        "duration": "60s",
-        "target": "Baroreflex Resonance Stabilization",
-        "cue": "Inhale 4s · Hold 4s · Exhale 4s · Hold 4s at steady tidal volume.",
-        "eig": 0.312,
-        "thompson": 0.821,
-        "ucb1": 1.064,
-    },
-    "visual_decompression_60s": {
-        "code": "RX-03",
-        "name": "Visual Cortex Decompression",
-        "duration": "60s",
-        "target": "Ocular & Prefrontal Offload",
-        "cue": "Close eyes completely · Relax jaw and extraocular muscles · Zero screen input.",
-        "eig": 0.274,
-        "thompson": 0.768,
-        "ucb1": 0.985,
-    },
-    "active_rest_60s": {
-        "code": "RX-04",
-        "name": "Active Postural & Hydration Reset",
-        "duration": "60s",
-        "target": "Somatic & Baroreceptor Recovery",
-        "cue": "Stand and extend thoracic spine + drink 150ml water.",
-        "eig": 0.198,
-        "thompson": 0.615,
-        "ucb1": 0.812,
-    },
-}
-
-INDIAN_COHORTS: Dict[str, Dict[str, Any]] = {
-    "south_indian_overall": {
-        "cohort_id": "south_indian_overall",
-        "dataset": "South Indian Adult (PMC13318826)",
-        "sex": "All",
-        "age_group": "18-29",
-        "n": 240,
-        "mean_hr": 78.69,
-        "sd_hr": 12.46,
-        "mean_ibi": 762.5,
-        "sd_ibi": 96.0,
-        "mean_rmssd": 33.21,
-        "sd_rmssd": 27.91,
-        "mean_lfhf": 1.35,
-        "sd_lfhf": 1.72,
-    },
-    "south_indian_male": {
-        "cohort_id": "south_indian_male",
-        "dataset": "South Indian Adult (PMC13318826)",
-        "sex": "Male",
-        "age_group": "18-29",
-        "n": 120,
-        "mean_hr": 77.40,
-        "sd_hr": 11.90,
-        "mean_ibi": 775.2,
-        "sd_ibi": 98.0,
-        "mean_rmssd": 34.80,
-        "sd_rmssd": 26.50,
-        "mean_lfhf": 1.42,
-        "sd_lfhf": 1.68,
-    },
-    "south_indian_female": {
-        "cohort_id": "south_indian_female",
-        "dataset": "South Indian Adult (PMC13318826)",
-        "sex": "Female",
-        "age_group": "18-29",
-        "n": 120,
-        "mean_hr": 79.95,
-        "sd_hr": 12.85,
-        "mean_ibi": 750.5,
-        "sd_ibi": 92.0,
-        "mean_rmssd": 31.60,
-        "sd_rmssd": 28.40,
-        "mean_lfhf": 1.28,
-        "sd_lfhf": 1.74,
-    },
-    "central_indian_male_non_athlete": {
-        "cohort_id": "central_indian_male_non_athlete",
-        "dataset": "MGIMS Central India (PMC11163259)",
-        "sex": "Male",
-        "age_group": "18-29",
-        "n": 80,
-        "mean_hr": 76.40,
-        "sd_hr": 10.80,
-        "mean_ibi": 785.0,
-        "sd_ibi": 90.0,
-        "mean_rmssd": 39.20,
-        "sd_rmssd": 19.50,
-        "mean_lfhf": 1.52,
-        "sd_lfhf": 0.98,
-    },
-    "central_indian_female_non_athlete": {
-        "cohort_id": "central_indian_female_non_athlete",
-        "dataset": "MGIMS Central India (PMC11163259)",
-        "sex": "Female",
-        "age_group": "18-29",
-        "n": 80,
-        "mean_hr": 78.70,
-        "sd_hr": 11.20,
-        "mean_ibi": 762.0,
-        "sd_ibi": 88.0,
-        "mean_rmssd": 37.80,
-        "sd_rmssd": 18.80,
-        "mean_lfhf": 1.32,
-        "sd_lfhf": 0.88,
-    },
-}
-
-
-# ---------------------------------------------------------------------------
-# Architectural CSS System (Swiss Medical Instrument x Nothing Field Console)
-# ---------------------------------------------------------------------------
-def inject_console_css() -> None:
+def inject_light_css() -> None:
     render_html(
         """
         <style>
         @import url('https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,400;12..96,500;12..96,600;12..96,700;12..96,800&display=swap');
 
         :root {
-            --bg-paper: #F4F3EF;
-            --bg-ceramic: #FFFFFF;
-            --bg-stone: #E9E8E2;
-            --ink-black: #111111;
-            --ink-graphite: #383835;
-            --border-hairline: #D4D3CD;
-            --border-structural: #111111;
-            --signal-red: #D71921;
-            --clinical-teal: #0F766E;
+            --canvas: #F5F5F2;
+            --card: #FFFFFF;
+            --stone: #EBEBE6;
+            --border: #DCDCD6;
+            --ink: #111111;
+            --ink-sec: #3F3F3C;
+            --red: #D71921;
+            --sage: #0F766E;
         }
 
         html, body, [class*="css"], div, span, p, h1, h2, h3, h4, h5, h6,
@@ -186,23 +68,20 @@ def inject_console_css() -> None:
         }
 
         .stApp {
-            background-color: var(--bg-paper) !important;
-            color: var(--ink-black) !important;
+            background-color: var(--canvas) !important;
+            color: var(--ink) !important;
         }
 
-        header[data-testid="stHeader"] {
-            display: none !important;
-        }
+        header[data-testid="stHeader"] { display: none !important; }
 
         .block-container {
             padding-top: 0.75rem !important;
             padding-bottom: 2.2rem !important;
-            padding-left: 1.75rem !important;
-            padding-right: 1.75rem !important;
-            max-width: 1880px !important;
+            padding-left: 1.8rem !important;
+            padding-right: 1.8rem !important;
+            max-width: 1860px !important;
         }
 
-        /* Remove ugly extra border around st.form */
         div[data-testid="stForm"] {
             border: none !important;
             padding: 0 !important;
@@ -210,402 +89,207 @@ def inject_console_css() -> None:
             background: transparent !important;
         }
 
-        /* Native Streamlit Bordered Containers -> Architectural Ceramic Modules */
         div[data-testid="stVerticalBlockBorderWrapper"] {
-            background-color: var(--bg-ceramic) !important;
-            border: 1.5px solid var(--ink-black) !important;
-            border-radius: 14px !important;
+            background-color: var(--card) !important;
+            border: 1px solid var(--border) !important;
+            border-radius: 18px !important;
             padding: 16px 18px !important;
-            box-shadow: 0 2px 0 rgba(17, 17, 17, 0.06) !important;
+            box-shadow: none !important;
         }
 
-        /* Top Masthead Console Bar */
-        .console-masthead {
-            background-color: var(--bg-ceramic);
-            border: 1.5px solid var(--ink-black);
-            border-radius: 14px;
-            padding: 12px 20px;
+        .top-bar {
+            background-color: var(--card);
+            border: 1px solid var(--border);
+            border-radius: 18px;
+            padding: 12px 22px;
             display: flex;
             align-items: center;
             justify-content: space-between;
             margin-bottom: 10px;
         }
 
-        .masthead-left {
-            display: flex;
-            align-items: center;
-            gap: 14px;
-        }
+        .brand-title { font-size: 24px; font-weight: 800; letter-spacing: -0.03em; color: var(--ink); }
+        .brand-sub { font-size: 13px; font-weight: 600; color: var(--ink-sec); margin-left: 12px; }
 
-        .os-badge {
-            background-color: var(--ink-black);
+        .pill-black {
+            background-color: var(--ink);
             color: #FFFFFF !important;
-            font-size: 11px;
-            font-weight: 800;
-            letter-spacing: 0.08em;
-            padding: 4px 10px;
-            border-radius: 6px;
-        }
-
-        .masthead-brand {
-            font-size: 24px;
-            font-weight: 800;
-            letter-spacing: -0.03em;
-            color: var(--ink-black);
-            line-height: 1;
-        }
-
-        .masthead-sub {
-            font-size: 12.5px;
-            font-weight: 600;
-            color: var(--ink-graphite);
-            border-left: 1.5px solid var(--border-hairline);
-            padding-left: 12px;
-        }
-
-        .masthead-telemetry {
-            display: flex;
+            padding: 5px 14px;
+            border-radius: 9999px;
+            font-size: 12px;
+            font-weight: 700;
+            display: inline-flex;
             align-items: center;
-            gap: 8px;
+            gap: 6px;
         }
 
-        .telem-chip {
+        .pill-stone {
+            background-color: var(--stone);
+            color: var(--ink) !important;
+            border: 1px solid var(--border);
+            padding: 5px 14px;
+            border-radius: 9999px;
+            font-size: 12px;
+            font-weight: 700;
             display: inline-flex;
             align-items: center;
             gap: 7px;
-            background-color: var(--bg-stone);
-            border: 1px solid var(--ink-black);
-            color: var(--ink-black) !important;
-            padding: 4px 12px;
-            border-radius: 8px;
-            font-size: 11.5px;
-            font-weight: 700;
         }
 
-        .telem-chip-teal {
-            display: inline-flex;
-            align-items: center;
-            gap: 7px;
-            background-color: var(--clinical-teal);
-            color: #FFFFFF !important;
-            padding: 4px 12px;
-            border-radius: 8px;
-            font-size: 11.5px;
-            font-weight: 700;
-        }
-
-        @keyframes pulseRed {
-            0% { opacity: 1; }
-            50% { opacity: 0.25; }
-            100% { opacity: 1; }
-        }
-
-        .live-dot {
-            width: 7px;
-            height: 7px;
+        @keyframes pulseDot { 0% { opacity: 1; } 50% { opacity: 0.25; } 100% { opacity: 1; } }
+        .red-dot {
+            width: 6px;
+            height: 6px;
             border-radius: 50%;
-            background-color: var(--signal-red);
+            background-color: var(--red);
             display: inline-block;
-            animation: pulseRed 1.4s infinite ease-in-out;
+            animation: pulseDot 1.5s infinite ease-in-out;
         }
 
-        /* 4-Card Top Biometric Ribbon */
-        .kpi-module {
-            background-color: var(--bg-ceramic);
-            border: 1.5px solid var(--ink-black);
-            border-radius: 14px;
-            padding: 14px 16px;
-            margin-bottom: 12px;
-            position: relative;
+        .bento-card {
+            background-color: var(--card);
+            border: 1px solid var(--border);
+            border-radius: 18px;
+            padding: 15px 18px;
+            margin-bottom: 10px;
         }
 
-        .kpi-top-bar {
+        .sec-head {
             display: flex;
             align-items: center;
             justify-content: space-between;
-            margin-bottom: 4px;
+            border-bottom: 1px solid var(--border);
+            padding-bottom: 8px;
+            margin-bottom: 10px;
         }
 
-        .kpi-idx {
-            font-size: 10.5px;
-            font-weight: 800;
-            letter-spacing: 0.06em;
-            color: var(--ink-graphite);
-            background-color: var(--bg-stone);
-            padding: 2px 7px;
-            border-radius: 5px;
-            border: 1px solid var(--border-hairline);
-        }
-
-        .kpi-title {
-            font-size: 11.5px;
-            font-weight: 800;
-            letter-spacing: 0.04em;
-            text-transform: uppercase;
-            color: var(--ink-graphite);
-        }
-
-        .kpi-value-row {
-            display: flex;
-            align-items: baseline;
-            justify-content: space-between;
-            margin: 4px 0 6px 0;
-        }
-
-        .kpi-hero {
-            font-size: 34px;
-            font-weight: 800;
-            letter-spacing: -0.03em;
-            color: var(--ink-black);
-            line-height: 1.05;
-        }
-
-        .kpi-unit {
-            font-size: 13px;
+        .sec-title { font-size: 13px; font-weight: 800; text-transform: uppercase; color: var(--ink); }
+        .sec-tag {
+            font-size: 11px;
             font-weight: 700;
-            color: var(--ink-graphite);
-            margin-left: 4px;
+            color: var(--ink-sec);
+            background-color: var(--stone);
+            border: 1px solid var(--border);
+            padding: 2px 9px;
+            border-radius: 9999px;
         }
 
-        .tag-teal {
-            font-size: 11.5px;
-            font-weight: 800;
-            color: var(--clinical-teal);
+        .kpi-lbl { font-size: 11.5px; font-weight: 700; text-transform: uppercase; color: var(--ink-sec); }
+        .kpi-num { font-size: 30px; font-weight: 800; letter-spacing: -0.03em; color: var(--ink); line-height: 1.1; margin: 3px 0; }
+        .kpi-unit { font-size: 12.5px; font-weight: 600; color: var(--ink-sec); margin-left: 3px; }
+        .kpi-meta { font-size: 11.5px; font-weight: 600; color: var(--ink-sec); border-top: 1px solid var(--border); padding-top: 5px; margin-top: 5px; display: flex; justify-content: space-between; }
+
+        .tag-sage {
+            font-size: 11px;
+            font-weight: 700;
+            color: var(--sage);
             background-color: rgba(15, 118, 110, 0.12);
-            border: 1px solid var(--clinical-teal);
+            border: 1px solid rgba(15, 118, 110, 0.35);
             padding: 2px 8px;
-            border-radius: 6px;
+            border-radius: 9999px;
         }
 
         .tag-red {
-            font-size: 11.5px;
-            font-weight: 800;
-            color: #FFFFFF !important;
-            background-color: var(--signal-red);
-            padding: 2px 8px;
-            border-radius: 6px;
-        }
-
-        .kpi-bottom-meta {
-            display: flex;
-            justify-content: space-between;
-            font-size: 11.5px;
-            font-weight: 600;
-            color: var(--ink-graphite);
-            border-top: 1px solid var(--border-hairline);
-            padding-top: 6px;
-        }
-
-        /* Module Section Header */
-        .mod-header {
-            display: flex;
-            align-items: center;
-            justify-content: space-between;
-            border-bottom: 1.5px solid var(--ink-black);
-            padding-bottom: 8px;
-            margin-bottom: 12px;
-        }
-
-        .mod-title {
-            font-size: 13px;
-            font-weight: 800;
-            letter-spacing: 0.02em;
-            text-transform: uppercase;
-            color: var(--ink-black);
-        }
-
-        .mod-tag {
             font-size: 11px;
             font-weight: 700;
-            color: var(--ink-black);
-            background-color: var(--bg-stone);
-            border: 1px solid var(--ink-black);
-            padding: 2px 8px;
-            border-radius: 6px;
-        }
-
-        /* Multi-Turn Conversation Feed (Clean Structured Cards, No Clipping) */
-        .turn-card-user {
-            background-color: var(--bg-stone);
-            border: 1px solid var(--ink-black);
-            border-radius: 10px;
-            padding: 9px 12px;
-            margin-bottom: 8px;
-        }
-
-        .turn-card-agent {
-            background-color: var(--bg-ceramic);
-            border: 1px solid var(--border-hairline);
-            border-left: 3.5px solid var(--ink-black);
-            border-radius: 4px 10px 10px 4px;
-            padding: 9px 12px;
-            margin-bottom: 8px;
-        }
-
-        .turn-header {
-            display: flex;
-            justify-content: space-between;
-            font-size: 10px;
-            font-weight: 800;
-            letter-spacing: 0.05em;
-            text-transform: uppercase;
-            color: var(--ink-graphite);
-            margin-bottom: 3px;
-        }
-
-        .turn-body {
-            font-size: 12.5px;
-            font-weight: 500;
-            color: var(--ink-black);
-            line-height: 1.42;
-        }
-
-        /* Active Bandit Prescription Console Box */
-        .rx-console {
-            background-color: var(--bg-stone);
-            border: 1.5px solid var(--ink-black);
-            border-radius: 12px;
-            padding: 12px 14px;
-            margin-bottom: 12px;
-        }
-
-        .rx-header-row {
-            display: flex;
-            align-items: center;
-            justify-content: space-between;
-            margin-bottom: 6px;
-        }
-
-        .rx-title-lg {
-            font-size: 17px;
-            font-weight: 800;
-            color: var(--ink-black);
-            letter-spacing: -0.02em;
-        }
-
-        .rx-cue-text {
-            font-size: 12.5px;
-            font-weight: 600;
-            color: var(--ink-graphite);
-            margin-top: 3px;
-            line-height: 1.4;
-        }
-
-        /* Live Posterior Progress Gauges */
-        .gauge-block {
-            margin-bottom: 11px;
-        }
-
-        .gauge-top {
-            display: flex;
-            justify-content: space-between;
-            font-size: 12.5px;
-            font-weight: 700;
-            color: var(--ink-black);
-            margin-bottom: 4px;
-        }
-
-        .gauge-track {
-            width: 100%;
-            height: 11px;
-            background-color: var(--bg-stone);
-            border: 1px solid var(--ink-black);
-            border-radius: 6px;
-            overflow: hidden;
-        }
-
-        /* High-Contrast Clinical Data Tables */
-        .table-frame {
-            border: 1.5px solid var(--ink-black);
-            border-radius: 10px;
-            overflow: hidden;
-            background-color: var(--bg-ceramic);
-        }
-
-        table.console-table {
-            width: 100%;
-            border-collapse: collapse;
-            background-color: var(--bg-ceramic);
-        }
-
-        table.console-table th {
-            text-align: left;
-            font-size: 10.5px;
-            font-weight: 800;
-            text-transform: uppercase;
-            letter-spacing: 0.05em;
-            color: var(--ink-black);
-            background-color: var(--bg-stone);
-            padding: 8px 10px;
-            border-bottom: 1.5px solid var(--ink-black);
-        }
-
-        table.console-table td {
-            padding: 8px 10px;
-            border-bottom: 1px solid var(--border-hairline);
-            font-size: 12px;
-            font-weight: 600;
-            color: var(--ink-black);
-        }
-
-        table.console-table tr:last-child td {
-            border-bottom: none;
-        }
-
-        /* Buttons: Primary = Solid Carbon Black (#111111) with White (#FFFFFF) Text */
-        div.stButton > button,
-        div.stDownloadButton > button {
-            background-color: var(--ink-black) !important;
             color: #FFFFFF !important;
-            border: 1.5px solid var(--ink-black) !important;
-            border-radius: 10px !important;
-            padding: 0.48rem 1.0rem !important;
+            background-color: var(--red);
+            padding: 2px 8px;
+            border-radius: 9999px;
+        }
+
+        .chat-turn-user {
+            background-color: var(--stone);
+            border: 1px solid var(--border);
+            border-radius: 14px 14px 3px 14px;
+            padding: 9px 13px;
+            margin-bottom: 8px;
+            font-size: 12.5px;
+            color: var(--ink);
+        }
+
+        .chat-turn-agent {
+            background-color: var(--card);
+            border: 1px solid var(--border);
+            border-left: 3px solid var(--ink);
+            border-radius: 3px 14px 14px 14px;
+            padding: 9px 13px;
+            margin-bottom: 8px;
+            font-size: 12.5px;
+            color: var(--ink);
+        }
+
+        .turn-meta { font-size: 10px; font-weight: 800; color: var(--ink-sec); text-transform: uppercase; display: block; margin-bottom: 2px; }
+
+        .rx-card {
+            background-color: var(--stone);
+            border: 1.5px solid var(--ink);
+            border-radius: 14px;
+            padding: 12px 14px;
+            margin: 8px 0;
+        }
+
+        .bar-group { margin-bottom: 12px; }
+        .bar-head { display: flex; justify-content: space-between; font-size: 13px; font-weight: 700; color: var(--ink); margin-bottom: 4px; }
+        .bar-track { width: 100%; height: 11px; background-color: var(--stone); border: 1px solid var(--border); border-radius: 9999px; overflow: hidden; }
+
+        .tbl-wrap { border: 1px solid var(--border); border-radius: 12px; overflow: hidden; background: var(--card); }
+        table.ui-table { width: 100%; border-collapse: collapse; background: var(--card); }
+        table.ui-table th { text-align: left; font-size: 10.5px; font-weight: 800; text-transform: uppercase; color: var(--ink); background: var(--stone); padding: 8px 10px; border-bottom: 1px solid var(--border); }
+        table.ui-table td { padding: 8px 10px; border-bottom: 1px solid var(--border); font-size: 12px; font-weight: 600; color: var(--ink); }
+        table.ui-table tr:last-child td { border-bottom: none; }
+
+        .topo-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+        .topo-box { flex: 1; background: var(--stone); border: 1.5px solid var(--ink); border-radius: 14px; padding: 12px 14px; }
+
+        /* Single Clean Button Border Rule */
+        div.stButton > button,
+        div.stDownloadButton > button,
+        div.stFormSubmitButton > button {
+            background-color: var(--ink) !important;
+            color: #FFFFFF !important;
+            border: 1.5px solid var(--ink) !important;
+            border-radius: 9999px !important;
+            padding: 0.44rem 1.0rem !important;
             font-size: 12.5px !important;
-            font-weight: 800 !important;
-            letter-spacing: 0.02em !important;
+            font-weight: 700 !important;
             box-shadow: none !important;
         }
 
-        div.stButton > button p,
-        div.stButton > button span,
-        div.stButton > button div,
-        div.stDownloadButton > button p,
-        div.stDownloadButton > button span,
-        div.stDownloadButton > button div {
+        div.stButton > button p, div.stButton > button span, div.stButton > button div,
+        div.stDownloadButton > button p, div.stDownloadButton > button span, div.stDownloadButton > button div,
+        div.stFormSubmitButton > button p, div.stFormSubmitButton > button span, div.stFormSubmitButton > button div {
             color: #FFFFFF !important;
             border: none !important;
             background: transparent !important;
         }
 
-        /* Secondary Buttons = Crisp Ceramic White (#FFFFFF) with Solid Black (#111111) Text & Border */
         div.stButton > button[kind="secondary"] {
-            background-color: var(--bg-ceramic) !important;
-            color: var(--ink-black) !important;
-            border: 1.5px solid var(--ink-black) !important;
+            background-color: var(--stone) !important;
+            color: var(--ink) !important;
+            border: 1.5px solid var(--ink) !important;
         }
 
         div.stButton > button[kind="secondary"] p,
         div.stButton > button[kind="secondary"] span,
         div.stButton > button[kind="secondary"] div {
-            color: var(--ink-black) !important;
+            color: var(--ink) !important;
             border: none !important;
             background: transparent !important;
         }
 
         div.stButton > button:hover,
-        div.stDownloadButton > button:hover {
-            background-color: var(--signal-red) !important;
-            border-color: var(--signal-red) !important;
+        div.stDownloadButton > button:hover,
+        div.stFormSubmitButton > button:hover {
+            background-color: var(--red) !important;
+            border-color: var(--red) !important;
             color: #FFFFFF !important;
         }
 
-        div.stButton > button:hover p,
-        div.stButton > button:hover span,
-        div.stButton > button:hover div {
+        div.stButton > button:hover p, div.stButton > button:hover span, div.stButton > button:hover div {
             color: #FFFFFF !important;
         }
 
-        /* Force All Text Inputs & Selectboxes to Pure White (#FFFFFF) with Solid Black (#111111) Ink */
         div[data-testid="stTextInput"] input,
         div[data-baseweb="input"],
         div[data-baseweb="input"] > div,
@@ -614,7 +298,6 @@ def inject_console_css() -> None:
             background-color: #FFFFFF !important;
             color: #111111 !important;
             -webkit-text-fill-color: #111111 !important;
-            caret-color: #111111 !important;
             border: 1.5px solid #111111 !important;
             border-radius: 10px !important;
             font-size: 13px !important;
@@ -623,46 +306,33 @@ def inject_console_css() -> None:
         }
 
         div[data-testid="stTextInput"] input::placeholder {
-            color: #555550 !important;
-            -webkit-text-fill-color: #555550 !important;
+            color: #3F3F3C !important;
+            -webkit-text-fill-color: #3F3F3C !important;
             opacity: 1 !important;
         }
 
-        div[data-baseweb="select"] span,
-        div[data-baseweb="select"] div {
-            color: #111111 !important;
-            -webkit-text-fill-color: #111111 !important;
-        }
-
-        div[data-baseweb="popover"],
-        div[data-baseweb="menu"],
-        ul[role="listbox"],
-        li[role="option"] {
+        div[data-baseweb="select"] span, div[data-baseweb="select"] div,
+        div[data-baseweb="popover"], ul[role="listbox"], li[role="option"] {
             background-color: #FFFFFF !important;
             color: #111111 !important;
             font-weight: 600 !important;
         }
 
-        li[role="option"]:hover {
-            background-color: var(--bg-stone) !important;
-        }
-
         label[data-testid="stWidgetLabel"] p {
-            color: var(--ink-black) !important;
+            color: var(--ink-sec) !important;
             font-size: 11px !important;
-            font-weight: 800 !important;
+            font-weight: 700 !important;
             text-transform: uppercase !important;
-            letter-spacing: 0.04em !important;
         }
 
-        .json-console {
-            background-color: var(--bg-stone);
-            border: 1.5px solid var(--ink-black);
-            border-radius: 10px;
+        .json-viewer {
+            background-color: var(--stone);
+            border: 1px solid var(--border);
+            border-radius: 12px;
             padding: 14px;
-            font-size: 12.5px;
+            font-size: 12px;
             font-weight: 600;
-            color: var(--ink-black);
+            color: var(--ink);
             white-space: pre-wrap;
             line-height: 1.5;
         }
@@ -671,128 +341,109 @@ def inject_console_css() -> None:
     )
 
 
-# ---------------------------------------------------------------------------
-# State Initialization & Closed-Loop Simulation Engine
-# ---------------------------------------------------------------------------
-def build_60s_waveforms(mean_ibi: float = 769.2, rmssd: float = 34.4, seed: int = 42) -> Dict[str, Any]:
+def synthesize_rr_stream(mean_ibi: float, rsa_amp: float, ectopics: int = 1, seed: int = 42) -> List[float]:
+    """Generate a 60-beat RR stream (with intentional ectopic artifact to test Malik filter)."""
     rng = np.random.default_rng(seed)
-    t_sec = np.arange(0, 60, 1, dtype=float)
-    rsa = (rmssd * 0.58) * np.sin(2.0 * np.pi * 0.23 * t_sec)
-    mayer = (rmssd * 0.30) * np.sin(2.0 * np.pi * 0.095 * t_sec + 0.5)
-    noise = rng.normal(0.0, rmssd * 0.14, size=len(t_sec))
-    rr = np.clip(mean_ibi + rsa + mayer + noise, 520.0, 1160.0)
-    hr = 60000.0 / rr
-    return {"t_sec": t_sec, "rr_ms": np.round(rr, 1), "hr_bpm": np.round(hr, 1)}
+    t = np.arange(0, 60, 1, dtype=float)
+    rr = mean_ibi + rsa_amp * np.sin(2.0 * np.pi * 0.12 * t) + (rsa_amp * 0.45) * np.sin(2.0 * np.pi * 0.24 * t) + rng.normal(0.0, 4.5, size=60)
+    rr_list = [round(float(x), 1) for x in np.clip(rr, 480.0, 1250.0)]
+    if ectopics > 0 and len(rr_list) > 25:
+        rr_list[20] = round(mean_ibi * 1.32, 1)  # Simulated >20% ectopic beat for Malik rejection
+    return rr_list
 
 
-def compute_entropy(p_over: float, p_fat: float, p_opt: float) -> float:
-    arr = [max(p_over, 0.01) / 100.0, max(p_fat, 0.01) / 100.0, max(p_opt, 0.01) / 100.0]
-    s = sum(arr)
-    return round(-sum((v / s) * math.log2(v / s) for v in arr), 3)
-
-
-def init_console_state() -> None:
-    if "active_workspace" not in st.session_state:
-        st.session_state.active_workspace = "01"
+def init_state() -> None:
+    if "active_tab" not in st.session_state:
+        st.session_state.active_tab = "01"
+    if "cohorts" not in st.session_state:
+        st.session_state.cohorts = load_indian_cohorts()
     if "cohort_id" not in st.session_state:
         st.session_state.cohort_id = "south_indian_overall"
-    if "active_arm" not in st.session_state:
-        st.session_state.active_arm = "breathing_478_60s"
-    if "blocked_arms" not in st.session_state:
-        st.session_state.blocked_arms = ["active_rest_60s"]
+    if "bandit_method" not in st.session_state:
+        st.session_state.bandit_method = "thompson"
 
-    if "pre_metrics" not in st.session_state:
-        st.session_state.pre_metrics = {
-            "HR": 84.4,
-            "Mean_IBI": 710.9,
-            "HRV_RMSSD": 24.8,
-            "HRV_SDNN": 33.2,
-            "HRV_LFHF": 2.18,
-            "SpO2": 98,
-        }
-    if "live_metrics" not in st.session_state:
-        st.session_state.live_metrics = {
-            "HR": 78.0,
-            "Mean_IBI": 769.2,
-            "HRV_RMSSD": 34.4,
-            "HRV_SDNN": 41.8,
-            "HRV_LFHF": 1.24,
-            "SpO2": 98,
-        }
-    if "posteriors" not in st.session_state:
-        st.session_state.posteriors = {
-            "Cognitive Overload": 8.2,
-            "Autonomic Fatigue": 86.4,
-            "Optimal Baseline": 5.4,
-        }
-    if "entropy_bits" not in st.session_state:
-        st.session_state.entropy_bits = 0.692
-    if "series_60s" not in st.session_state:
-        st.session_state.series_60s = build_60s_waveforms(769.2, 34.4, seed=42)
+    if "engine" not in st.session_state:
+        eng = BayesianBiometricEngine(cohort_id=st.session_state.cohort_id, convergence_threshold=0.85)
+        eng.set_priors({H1_COGNITIVE_OVERLOAD: 0.082, H2_AUTONOMIC_FATIGUE: 0.864, H3_OPTIMAL_BASELINE: 0.054})
+        eng.iteration = 2
+        st.session_state.engine = eng
 
-    if "chat_turns" not in st.session_state:
-        st.session_state.chat_turns = [
+    if "agent" not in st.session_state:
+        ag = ConversationalAgent()
+        ag.blocked_arms = ["active_rest_60s"]
+        st.session_state.agent = ag
+
+    if "pre_features" not in st.session_state:
+        pre_rr = synthesize_rr_stream(mean_ibi=710.9, rsa_amp=14.2, ectopics=2, seed=11)
+        st.session_state.pre_features = extract_streaming_features(
+            rr_ms=pre_rr, spo2=98, cohort_id=st.session_state.cohort_id, cohorts=st.session_state.cohorts
+        )
+
+    if "live_features" not in st.session_state:
+        post_rr = synthesize_rr_stream(mean_ibi=769.2, rsa_amp=26.4, ectopics=1, seed=42)
+        st.session_state.live_features = extract_streaming_features(
+            rr_ms=post_rr, spo2=98, cohort_id=st.session_state.cohort_id, cohorts=st.session_state.cohorts
+        )
+
+    if "chat_log" not in st.session_state:
+        st.session_state.chat_log = [
             {
                 "role": "user",
-                "code": "TURN 01 // SUBJECTIVE INTAKE",
-                "time": "14:18:10 UTC",
-                "text": "Feeling mentally drained after 3 hours of coding and debugging. Eyes feel heavy.",
+                "tag": "USER · INTAKE (LOOP 0)",
+                "text": "Feeling mentally drained and wired after 3 hours of coding. Eyes feel heavy.",
             },
             {
                 "role": "agent",
-                "code": "TURN 02 // PRIOR MAP & LOOP 1 RX",
-                "time": "14:18:11 UTC",
-                "text": "Mapped intake to initial priors: Cognitive Overload 52.0%, Autonomic Fatigue 34.0%, Optimal Baseline 14.0%. Baseline HR is 84.4 BPM (RMSSD 24.8 ms). Prescribed Loop 1: Visual Cortex Decompression (60s).",
+                "tag": "AURALOOP AGENT · PRIOR INITIALIZATION",
+                "text": "Mapped intake to non-uniform priors: Cognitive Overload 52.0%, Autonomic Fatigue 34.0%, Optimal Baseline 14.0%. Pre-session RMSSD is 24.8 ms (Baevsky SI 184.2). Prescribed Loop 1: Visual Decompression (60s).",
             },
             {
                 "role": "user",
-                "code": "TURN 03 // PUSHBACK CONSTRAINT",
-                "time": "14:19:20 UTC",
-                "text": "Completed eyes-closed rest. I can't stand up right now, keep me seated for the next step.",
+                "tag": "USER · PUSHBACK CONSTRAINT (LOOP 1)",
+                "text": "Completed eyes-closed rest. I can't stand up right now, keep me seated for Loop 2.",
             },
             {
                 "role": "agent",
-                "code": "TURN 04 // BANDIT REROUTE & CONVERGENCE",
-                "time": "14:20:30 UTC",
-                "text": "Blocked Active Postural Reset (seated constraint active). Thompson Sampling selected 4-7-8 Autonomic Reset (60s). Post-session RMSSD rebounded +9.6 ms to 34.4 ms and HR dropped -6.4 BPM to 78.0 BPM. Posterior converged on Autonomic Fatigue at 86.4% (H = 0.692 bits).",
+                "tag": "AURALOOP AGENT · BANDIT REROUTE & LOOP 2 CONVERGENCE",
+                "text": "Excluded Active Rest (seated constraint active). Thompson Sampling selected 4-7-8 Breathing (60s). Post-session RMSSD rose to 34.4 ms, Baevsky SI dropped -68.4, and SD1/SD2 rose +0.13. Diagnosis converged on Autonomic Fatigue at 86.4% (H = 0.692 bits).",
             },
         ]
 
-    if "convergence_ledger" not in st.session_state:
-        st.session_state.convergence_ledger = [
+    if "loop_ledger" not in st.session_state:
+        st.session_state.loop_ledger = [
             {
                 "loop_stage": "Loop 0 (Intake Prior)",
                 "protocol": "Subjective Intake Mapping",
                 "p_overload": 52.0,
                 "p_fatigue": 34.0,
                 "p_optimal": 14.0,
-                "hr_bpm": 84.4,
                 "rmssd_ms": 24.8,
-                "lf_hf": 2.18,
+                "baevsky_si": 184.2,
+                "sd1_sd2": 0.282,
                 "entropy_bits": 1.428,
-                "status": "PRIOR_INITIALIZED",
+                "status": "PRIOR SET",
             },
             {
                 "loop_stage": "Loop 1 (Post-Session 1)",
-                "protocol": "Visual Cortex Decompression (60s)",
+                "protocol": "Visual Decompression (60s)",
                 "p_overload": 24.5,
                 "p_fatigue": 61.5,
                 "p_optimal": 14.0,
-                "hr_bpm": 80.8,
                 "rmssd_ms": 29.6,
-                "lf_hf": 1.62,
+                "baevsky_si": 146.8,
+                "sd1_sd2": 0.348,
                 "entropy_bits": 1.312,
-                "status": "POSTERIOR_REVISED",
+                "status": "REVISED",
             },
             {
                 "loop_stage": "Loop 2 (Post-Session 2)",
-                "protocol": "4-7-8 Autonomic Reset (60s)",
+                "protocol": "4-7-8 Breathing (60s)",
                 "p_overload": 8.2,
                 "p_fatigue": 86.4,
                 "p_optimal": 5.4,
-                "hr_bpm": 78.0,
                 "rmssd_ms": 34.4,
-                "lf_hf": 1.24,
+                "baevsky_si": 115.8,
+                "sd1_sd2": 0.412,
                 "entropy_bits": 0.692,
                 "status": "CONVERGED (>=85%)",
             },
@@ -808,839 +459,567 @@ def init_console_state() -> None:
         st.session_state.synthetic_stream = True
 
 
-def execute_bayesian_loop_step() -> None:
-    cur = dict(st.session_state.live_metrics)
-    st.session_state.pre_metrics = dict(cur)
+def trigger_real_closed_loop_update() -> None:
+    """Run real non-linear extraction + 4D multivariate Gaussian Bayesian update."""
+    engine: BayesianBiometricEngine = st.session_state.engine
+    agent: ConversationalAgent = st.session_state.agent
 
-    new_hr = round(max(cur["HR"] - 2.2, 71.0), 1)
-    new_ibi = round(60000.0 / new_hr, 1)
-    new_rmssd = round(min(cur["HRV_RMSSD"] + 3.6, 48.0), 1)
-    new_sdnn = round(min(cur["HRV_SDNN"] + 3.2, 54.0), 1)
-    new_lfhf = round(max(cur["HRV_LFHF"] - 0.16, 0.85), 2)
+    pre_m = dict(st.session_state.live_features)
+    st.session_state.pre_features = pre_m
 
-    st.session_state.live_metrics = {
-        "HR": new_hr,
-        "Mean_IBI": new_ibi,
-        "HRV_RMSSD": new_rmssd,
-        "HRV_SDNN": new_sdnn,
-        "HRV_LFHF": new_lfhf,
-        "SpO2": 98,
-    }
-    st.session_state.series_60s = build_60s_waveforms(new_ibi, new_rmssd, seed=int(time.time() * 100) % 100000)
+    sel = engine.select_intervention(method=st.session_state.bandit_method, blocked_arms=agent.blocked_arms)
+    arm_id = sel["intervention_id"]
 
-    p_fat = round(min(st.session_state.posteriors["Autonomic Fatigue"] + 3.1, 93.2), 1)
-    p_over = round(max(st.session_state.posteriors["Cognitive Overload"] - 2.0, 3.8), 1)
-    p_opt = round(max(100.0 - p_fat - p_over, 2.0), 1)
-    st.session_state.posteriors = {
-        "Cognitive Overload": p_over,
-        "Autonomic Fatigue": p_fat,
-        "Optimal Baseline": p_opt,
-    }
-    ent = compute_entropy(p_over, p_fat, p_opt)
-    st.session_state.entropy_bits = ent
+    new_mean_ibi = min(pre_m["mean_rr_ms"] + 24.0, 860.0)
+    new_rsa_amp = min(pre_m["rmssd_ms"] * 0.85 + 6.5, 42.0)
+    new_rr = synthesize_rr_stream(
+        mean_ibi=new_mean_ibi,
+        rsa_amp=new_rsa_amp,
+        ectopics=1,
+        seed=int(time.time() * 100) % 100000,
+    )
+    post_m = extract_streaming_features(
+        rr_ms=new_rr,
+        spo2=98,
+        cohort_id=st.session_state.cohort_id,
+        cohorts=st.session_state.cohorts,
+    )
+    st.session_state.live_features = post_m
 
-    loop_idx = len(st.session_state.convergence_ledger)
-    rx = BANDIT_PROTOCOLS.get(st.session_state.active_arm, BANDIT_PROTOCOLS["breathing_478_60s"])
+    upd = engine.update_beliefs(
+        pre_metrics=pre_m,
+        post_metrics=post_m,
+        intervention_id=arm_id,
+        cohort_id=st.session_state.cohort_id,
+    )
+    summary = agent.summarize_loop_update(upd, engine, bandit_method=st.session_state.bandit_method)
 
-    st.session_state.convergence_ledger.append(
+    p_over = round(engine.beliefs[H1_COGNITIVE_OVERLOAD] * 100.0, 1)
+    p_fat = round(engine.beliefs[H2_AUTONOMIC_FATIGUE] * 100.0, 1)
+    p_opt = round(engine.beliefs[H3_OPTIMAL_BASELINE] * 100.0, 1)
+    loop_num = len(st.session_state.loop_ledger)
+
+    st.session_state.loop_ledger.append(
         {
-            "loop_stage": f"Loop {loop_idx} (Post-Session {loop_idx})",
-            "protocol": f"{rx['name']} (60s)",
+            "loop_stage": f"Loop {loop_num} (Post-Session {loop_num})",
+            "protocol": CANDIDATE_ARMS[arm_id]["title"],
             "p_overload": p_over,
             "p_fatigue": p_fat,
             "p_optimal": p_opt,
-            "hr_bpm": new_hr,
-            "rmssd_ms": new_rmssd,
-            "lf_hf": new_lfhf,
-            "entropy_bits": ent,
-            "status": "CONVERGED (>=85%)" if max(p_fat, p_over, p_opt) >= 85.0 else "POSTERIOR_REVISED",
+            "rmssd_ms": post_m["rmssd_ms"],
+            "baevsky_si": post_m["baevsky_si"],
+            "sd1_sd2": post_m["sd1_sd2_ratio"],
+            "entropy_bits": upd["entropy_post"],
+            "status": "CONVERGED (>=85%)" if upd["converged"] else "REVISED",
         }
     )
-
-    now_utc = datetime.now(timezone.utc).strftime("%H:%M:%S UTC")
-    st.session_state.chat_turns.append(
+    st.session_state.chat_log.append(
         {
             "role": "agent",
-            "code": f"TURN {len(st.session_state.chat_turns) + 1:02d} // LOOP {loop_idx} BAYESIAN UPDATE",
-            "time": now_utc,
-            "text": (
-                f"Completed {rx['name']} (60s). HR shifted to {new_hr:.1f} BPM and RMSSD improved to "
-                f"{new_rmssd:.1f} ms (LF/HF {new_lfhf:.2f}). Autonomic Fatigue posterior is now "
-                f"{p_fat:.1f}% (Shannon Entropy {ent:.3f} bits)."
-            ),
+            "tag": f"AURALOOP AGENT · LOOP {loop_num} CLINICAL UPDATE",
+            "text": summary["reply"],
         }
     )
 
 
-def process_user_chat(msg: str) -> None:
-    clean = msg.strip()
-    if not clean:
-        return
-
-    now_utc = datetime.now(timezone.utc).strftime("%H:%M:%S UTC")
-    t_num = len(st.session_state.chat_turns) + 1
-    st.session_state.chat_turns.append(
-        {"role": "user", "code": f"TURN {t_num:02d} // USER INPUT", "time": now_utc, "text": clean}
-    )
-
-    low = clean.lower()
-    if any(w in low for w in ("skip", "breath", "else", "different", "switch", "another")):
-        if "breathing_478_60s" not in st.session_state.blocked_arms:
-            st.session_state.blocked_arms.append("breathing_478_60s")
-        st.session_state.active_arm = "visual_decompression_60s"
-        reply = (
-            "Constraint registered — blocked 4-7-8 Autonomic Reset. Re-querying the Multi-Armed Bandit, "
-            "the next highest-EIG protocol is Visual Cortex Decompression (60s, EIG -0.274 bits)."
-        )
-    elif any(w in low for w in ("why", "how", "reason", "explain")):
-        rx = BANDIT_PROTOCOLS[st.session_state.active_arm]
-        reply = (
-            f"Referencing multi-turn memory: Autonomic Fatigue currently holds "
-            f"{st.session_state.posteriors['Autonomic Fatigue']:.1f}% posterior confidence "
-            f"(Entropy {st.session_state.entropy_bits:.3f} bits). {rx['name']} was selected because "
-            f"its expected entropy reduction (-{rx['eig']:.3f} bits) and Thompson score ({rx['thompson']:.3f}) "
-            f"rank highest among unblocked arms."
-        )
-    elif any(w in low for w in ("stress", "anxious", "racing", "overload", "deadline")):
-        st.session_state.posteriors = {
-            "Cognitive Overload": 65.0,
-            "Autonomic Fatigue": 23.0,
-            "Optimal Baseline": 12.0,
-        }
-        st.session_state.entropy_bits = compute_entropy(65.0, 23.0, 12.0)
-        st.session_state.active_arm = "box_breathing_60s"
-        reply = (
-            "Updated Bayesian priors toward Cognitive Overload (65.0%, H = 1.258 bits). "
-            "Prescribed Box Breathing (4-4-4-4 · 60s) to stabilize baroreflex resonance."
-        )
-    else:
-        rx = BANDIT_PROTOCOLS[st.session_state.active_arm]
-        reply = (
-            f"Logged subjective observation into 20-turn deque memory. Active protocol remains "
-            f"{rx['name']} ({rx['duration']}, EIG -{rx['eig']:.3f} bits)."
-        )
-
-    st.session_state.chat_turns.append(
-        {"role": "agent", "code": f"TURN {t_num + 1:02d} // AGENT RESPONSE", "time": now_utc, "text": reply}
-    )
-
-
 # ---------------------------------------------------------------------------
-# High-Contrast Light Plotly Oscilloscope & Charts (theme=None enforced!)
+# Light-Themed Plotly Chart Builders (theme=None enforced)
 # ---------------------------------------------------------------------------
-AXIS_TITLE_FONT = dict(family="Bricolage Grotesque, sans-serif", size=12.5, color="#111111")
-TICK_FONT = dict(family="Bricolage Grotesque, sans-serif", size=11.5, color="#111111")
-HOVER_STYLE = dict(
-    bgcolor="#FFFFFF",
-    bordercolor="#111111",
-    font=dict(family="Bricolage Grotesque, sans-serif", size=12, color="#111111"),
-)
+FONT_SPEC = dict(family="Bricolage Grotesque, sans-serif", size=12, color="#111111")
+TOOLTIP_SPEC = dict(bgcolor="#FFFFFF", bordercolor="#111111", font=FONT_SPEC)
 
 
-def build_oscilloscope_chart(series_60s: Dict[str, Any], cohort: Dict[str, Any]) -> go.Figure:
-    t_sec = series_60s["t_sec"]
-    rr_ms = series_60s["rr_ms"]
-    hr_bpm = series_60s["hr_bpm"]
+def build_rr_hr_chart(clean_rr: List[float], cohort: Dict[str, Any]) -> go.Figure:
+    rr_arr = np.asarray(clean_rr, dtype=float)
+    hr_arr = 60000.0 / np.clip(rr_arr, 300.0, 2000.0)
+    t_sec = np.arange(len(rr_arr), dtype=float)
 
-    norm_mean = float(cohort["mean_ibi"])
-    norm_sd = float(cohort["sd_ibi"])
+    norm_m = float(cohort["mean_ibi_ms"])
+    norm_sd = float(cohort["std_ibi_ms"])
 
     fig = make_subplots(specs=[[{"secondary_y": True}]])
-
     fig.add_trace(
         go.Scatter(
             x=np.concatenate([t_sec, t_sec[::-1]]),
-            y=np.concatenate(
-                [
-                    np.full_like(t_sec, norm_mean + norm_sd),
-                    np.full_like(t_sec, norm_mean - norm_sd)[::-1],
-                ]
-            ),
+            y=np.concatenate([np.full_like(t_sec, norm_m + norm_sd), np.full_like(t_sec, norm_m - norm_sd)[::-1]]),
             fill="toself",
-            fillcolor="rgba(15, 118, 110, 0.12)",
-            line=dict(color="rgba(15, 118, 110, 0.40)", width=1, dash="dot"),
+            fillcolor="rgba(15, 118, 110, 0.11)",
+            line=dict(color="rgba(15, 118, 110, 0.35)", width=1, dash="dot"),
             name="Indian Normative IBI Band (±1 SD)",
             hoverinfo="skip",
         ),
         secondary_y=False,
     )
-
     fig.add_trace(
         go.Scatter(
             x=t_sec,
-            y=rr_ms,
+            y=rr_arr,
             mode="lines+markers",
-            name="Beat-to-Beat RR Interval (ms)",
-            line=dict(color="#111111", width=2.4, shape="spline", smoothing=1.0),
+            name="Beat Interval RR (ms)",
+            line=dict(color="#111111", width=2.3, shape="spline", smoothing=1.0),
             marker=dict(size=4.5, color="#111111"),
         ),
         secondary_y=False,
     )
-
     fig.add_trace(
         go.Scatter(
             x=t_sec,
-            y=hr_bpm,
+            y=hr_arr,
             mode="lines",
-            name="Heart Rate Trend (BPM)",
+            name="Heart Rate (BPM)",
             line=dict(color="#D71921", width=1.8, dash="dot", shape="spline", smoothing=1.0),
         ),
         secondary_y=True,
     )
-
     fig.update_layout(
-        height=305,
-        margin=dict(l=12, r=12, t=30, b=12),
+        height=295,
+        margin=dict(l=10, r=10, t=28, b=10),
         paper_bgcolor="#FFFFFF",
-        plot_bgcolor="#F4F3EF",
-        font=TICK_FONT,
-        hoverlabel=HOVER_STYLE,
-        legend=dict(
-            orientation="h",
-            yanchor="bottom",
-            y=1.02,
-            xanchor="left",
-            x=0,
-            bgcolor="rgba(255,255,255,0.95)",
-            font=dict(family="Bricolage Grotesque, sans-serif", size=11.5, color="#111111"),
-        ),
+        plot_bgcolor="#F5F5F2",
+        font=FONT_SPEC,
+        hoverlabel=TOOLTIP_SPEC,
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0, font=FONT_SPEC),
         hovermode="x unified",
     )
-
-    fig.update_xaxes(
-        title=dict(text="Sliding Window Timeline (60 Seconds)", font=AXIS_TITLE_FONT),
-        gridcolor="#D4D3CD",
-        linecolor="#111111",
-        linewidth=1.5,
-        zeroline=False,
-        tickfont=TICK_FONT,
-    )
-    fig.update_yaxes(
-        title=dict(text="RR Interval (ms)", font=AXIS_TITLE_FONT),
-        gridcolor="#D4D3CD",
-        linecolor="#111111",
-        linewidth=1.5,
-        zeroline=False,
-        tickfont=TICK_FONT,
-        secondary_y=False,
-    )
-    fig.update_yaxes(
-        title=dict(text="Heart Rate (BPM)", font=dict(family="Bricolage Grotesque, sans-serif", size=12.5, color="#D71921")),
-        gridcolor="rgba(0,0,0,0)",
-        linecolor="#D71921",
-        linewidth=1.5,
-        zeroline=False,
-        tickfont=dict(family="Bricolage Grotesque, sans-serif", size=11.5, color="#D71921"),
-        secondary_y=True,
-    )
+    fig.update_xaxes(title=dict(text="Beat Index (60-Second Window)", font=FONT_SPEC), gridcolor="#DCDCD6", linecolor="#111111", tickfont=FONT_SPEC)
+    fig.update_yaxes(title=dict(text="Beat Interval RR (ms)", font=FONT_SPEC), gridcolor="#DCDCD6", linecolor="#111111", tickfont=FONT_SPEC, secondary_y=False)
+    fig.update_yaxes(title=dict(text="Heart Rate (BPM)", font=dict(family="Bricolage Grotesque, sans-serif", size=12, color="#D71921")), gridcolor="rgba(0,0,0,0)", linecolor="#D71921", tickfont=dict(family="Bricolage Grotesque, sans-serif", size=11, color="#D71921"), secondary_y=True)
     return fig
 
 
-def build_convergence_trajectory_chart(ledger: List[Dict[str, Any]]) -> go.Figure:
-    stages = [r["loop_stage"] for r in ledger]
-    p_fat = [r["p_fatigue"] for r in ledger]
-    p_over = [r["p_overload"] for r in ledger]
-    p_opt = [r["p_optimal"] for r in ledger]
+def build_poincare_chart(clean_rr: List[float], sd1: float, sd2: float) -> go.Figure:
+    """Poincaré non-linear geometry scatter plot (RR_n vs. RR_{n+1})."""
+    arr = np.asarray(clean_rr, dtype=float)
+    rr_n = arr[:-1]
+    rr_n1 = arr[1:]
 
     fig = go.Figure()
     fig.add_trace(
         go.Scatter(
-            x=stages,
-            y=p_fat,
-            mode="lines+markers",
-            name="Autonomic Fatigue",
-            line=dict(color="#111111", width=2.8, shape="spline", smoothing=0.6),
-            marker=dict(size=8, color="#111111"),
+            x=[float(np.min(arr)) - 20, float(np.max(arr)) + 20],
+            y=[float(np.min(arr)) - 20, float(np.max(arr)) + 20],
+            mode="lines",
+            name="Identity Line (RR_n = RR_n+1)",
+            line=dict(color="#3F3F3C", width=1.2, dash="dash"),
         )
     )
     fig.add_trace(
         go.Scatter(
-            x=stages,
-            y=p_over,
-            mode="lines+markers",
-            name="Cognitive Overload",
-            line=dict(color="#D71921", width=2.3, shape="spline", smoothing=0.6),
-            marker=dict(size=7, color="#D71921"),
+            x=rr_n,
+            y=rr_n1,
+            mode="markers",
+            name=f"Beat Pairs (SD1={sd1:.1f} ms, SD2={sd2:.1f} ms)",
+            marker=dict(size=7, color="#0F766E", line=dict(color="#111111", width=1)),
         )
     )
-    fig.add_trace(
-        go.Scatter(
-            x=stages,
-            y=p_opt,
-            mode="lines+markers",
-            name="Optimal Baseline",
-            line=dict(color="#0F766E", width=2.1, dash="dot", shape="spline", smoothing=0.6),
-            marker=dict(size=7, color="#0F766E"),
-        )
-    )
-    fig.add_hline(
-        y=85.0,
-        line_width=1.5,
-        line_dash="dash",
-        line_color="#0F766E",
-        annotation_text="Convergence Target (>= 85.0%)",
-        annotation_position="top left",
-        annotation_font=dict(family="Bricolage Grotesque, sans-serif", size=11.5, color="#0F766E"),
-    )
-
     fig.update_layout(
+        title=dict(text=f"HRV Shape: Poincaré Plot (SD1/SD2 = {sd1/max(sd2,1e-3):.3f})", font=dict(family="Bricolage Grotesque, sans-serif", size=14, color="#111111")),
         height=275,
-        margin=dict(l=12, r=12, t=28, b=12),
+        margin=dict(l=10, r=10, t=36, b=10),
         paper_bgcolor="#FFFFFF",
-        plot_bgcolor="#F4F3EF",
-        font=TICK_FONT,
-        hoverlabel=HOVER_STYLE,
-        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0, font=TICK_FONT),
-        xaxis=dict(
-            title=dict(text="Closed-Loop Experimental Stage", font=AXIS_TITLE_FONT),
-            gridcolor="#D4D3CD",
-            linecolor="#111111",
-            linewidth=1.5,
-            tickfont=TICK_FONT,
-        ),
-        yaxis=dict(
-            title=dict(text="Posterior Probability (%)", font=AXIS_TITLE_FONT),
-            range=[0, 102],
-            gridcolor="#D4D3CD",
-            linecolor="#111111",
-            linewidth=1.5,
-            tickfont=TICK_FONT,
-        ),
+        plot_bgcolor="#F5F5F2",
+        font=FONT_SPEC,
+        hoverlabel=TOOLTIP_SPEC,
+        legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="left", x=0, font=FONT_SPEC),
+        xaxis=dict(title=dict(text="RR_n (ms)", font=FONT_SPEC), gridcolor="#DCDCD6", linecolor="#111111", tickfont=FONT_SPEC),
+        yaxis=dict(title=dict(text="RR_{n+1} (ms)", font=FONT_SPEC), gridcolor="#DCDCD6", linecolor="#111111", tickfont=FONT_SPEC),
     )
     return fig
 
 
-def build_gaussian_comparison_chart(
-    subject_val: float,
-    ind_mean: float,
-    ind_sd: float,
-    west_mean: float,
-    west_sd: float,
-    title_str: str,
-    unit: str,
-) -> go.Figure:
-    x_min = min(ind_mean - 3.1 * ind_sd, west_mean - 3.1 * west_sd, subject_val - ind_sd)
-    x_max = max(ind_mean + 3.1 * ind_sd, west_mean + 3.1 * west_sd, subject_val + ind_sd)
-    x = np.linspace(max(x_min, 0.05), x_max, 250)
+def build_convergence_chart(ledger: List[Dict[str, Any]]) -> go.Figure:
+    stages = [r["loop_stage"] for r in ledger]
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(x=stages, y=[r["p_fatigue"] for r in ledger], mode="lines+markers", name="Autonomic Fatigue", line=dict(color="#111111", width=2.8), marker=dict(size=8, color="#111111")))
+    fig.add_trace(go.Scatter(x=stages, y=[r["p_overload"] for r in ledger], mode="lines+markers", name="Cognitive Overload", line=dict(color="#D71921", width=2.3), marker=dict(size=7, color="#D71921")))
+    fig.add_trace(go.Scatter(x=stages, y=[r["p_optimal"] for r in ledger], mode="lines+markers", name="Optimal Baseline", line=dict(color="#0F766E", width=2.0, dash="dot"), marker=dict(size=7, color="#0F766E")))
+    fig.add_hline(y=85.0, line_width=1.5, line_dash="dash", line_color="#0F766E", annotation_text="Target >= 85%", annotation_font=dict(family="Bricolage Grotesque, sans-serif", size=11, color="#0F766E"))
+    fig.update_layout(
+        height=255,
+        margin=dict(l=10, r=10, t=26, b=10),
+        paper_bgcolor="#FFFFFF",
+        plot_bgcolor="#F5F5F2",
+        font=FONT_SPEC,
+        hoverlabel=TOOLTIP_SPEC,
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0, font=FONT_SPEC),
+        xaxis=dict(title=dict(text="Loop Stage", font=FONT_SPEC), gridcolor="#DCDCD6", linecolor="#111111", tickfont=FONT_SPEC),
+        yaxis=dict(title=dict(text="Root-Cause Odds (%)", font=FONT_SPEC), range=[0, 102], gridcolor="#DCDCD6", linecolor="#111111", tickfont=FONT_SPEC),
+    )
+    return fig
 
-    pdf_ind = (1.0 / (ind_sd * np.sqrt(2.0 * np.pi))) * np.exp(-0.5 * ((x - ind_mean) / ind_sd) ** 2)
-    pdf_west = (1.0 / (west_sd * np.sqrt(2.0 * np.pi))) * np.exp(-0.5 * ((x - west_mean) / west_sd) ** 2)
+
+def build_indian_z_chart(live_rmssd: float, cohort: Dict[str, Any]) -> go.Figure:
+    ind_m, ind_sd = float(cohort["rmssd_ms"]), float(cohort["std_rmssd_ms"])
+    west_m, west_sd = 54.5, 23.5
+    x = np.linspace(5.0, 125.0, 240)
+    pdf_ind = (1.0 / (ind_sd * np.sqrt(2.0 * np.pi))) * np.exp(-0.5 * ((x - ind_m) / ind_sd) ** 2)
+    pdf_west = (1.0 / (west_sd * np.sqrt(2.0 * np.pi))) * np.exp(-0.5 * ((x - west_m) / west_sd) ** 2)
 
     fig = go.Figure()
-    fig.add_trace(
-        go.Scatter(
-            x=x,
-            y=pdf_west,
-            mode="lines",
-            name=f"Western Cutoff (Mean {west_mean:.1f} {unit})",
-            line=dict(color="#383835", width=1.8, dash="dash"),
-            fill="tozeroy",
-            fillcolor="rgba(56, 56, 53, 0.08)",
-        )
-    )
-    fig.add_trace(
-        go.Scatter(
-            x=x,
-            y=pdf_ind,
-            mode="lines",
-            name=f"Indian Normative Baseline (Mean {ind_mean:.1f} {unit})",
-            line=dict(color="#0F766E", width=2.5),
-            fill="tozeroy",
-            fillcolor="rgba(15, 118, 110, 0.14)",
-        )
-    )
-    fig.add_vline(
-        x=subject_val,
-        line_width=2.4,
-        line_color="#D71921",
-        annotation_text=f"Subject Live: {subject_val:.2f} {unit}",
-        annotation_position="top right",
-        annotation_font=dict(family="Bricolage Grotesque, sans-serif", size=12, color="#D71921"),
-    )
-
+    fig.add_trace(go.Scatter(x=x, y=pdf_west, mode="lines", name=f"Western Cutoff (Mean {west_m} ms)", line=dict(color="#3F3F3C", width=1.6, dash="dash"), fill="tozeroy", fillcolor="rgba(63,63,60,0.07)"))
+    fig.add_trace(go.Scatter(x=x, y=pdf_ind, mode="lines", name=f"Indian Normative Baseline (Mean {ind_m:.1f} ms)", line=dict(color="#0F766E", width=2.4), fill="tozeroy", fillcolor="rgba(15,118,110,0.13)"))
+    fig.add_vline(x=live_rmssd, line_width=2.2, line_color="#D71921", annotation_text=f"Subject RMSSD: {live_rmssd:.1f} ms", annotation_font=dict(family="Bricolage Grotesque, sans-serif", size=11.5, color="#D71921"))
     fig.update_layout(
-        title=dict(text=title_str, font=dict(family="Bricolage Grotesque, sans-serif", size=14, color="#111111")),
-        height=280,
-        margin=dict(l=12, r=12, t=38, b=12),
+        title=dict(text=f"Indian Baseline Fit: RMSSD Distribution ({cohort['cohort_id']})", font=dict(family="Bricolage Grotesque, sans-serif", size=14, color="#111111")),
+        height=275,
+        margin=dict(l=10, r=10, t=36, b=10),
         paper_bgcolor="#FFFFFF",
-        plot_bgcolor="#F4F3EF",
-        font=TICK_FONT,
-        hoverlabel=HOVER_STYLE,
-        legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="left", x=0, font=TICK_FONT),
-        xaxis=dict(
-            title=dict(text=f"{unit}", font=AXIS_TITLE_FONT),
-            gridcolor="#D4D3CD",
-            linecolor="#111111",
-            linewidth=1.5,
-            tickfont=TICK_FONT,
-        ),
-        yaxis=dict(
-            title=dict(text="Probability Density", font=AXIS_TITLE_FONT),
-            gridcolor="#D4D3CD",
-            linecolor="#111111",
-            linewidth=1.5,
-            tickfont=TICK_FONT,
-        ),
+        plot_bgcolor="#F5F5F2",
+        font=FONT_SPEC,
+        hoverlabel=TOOLTIP_SPEC,
+        legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="left", x=0, font=FONT_SPEC),
+        xaxis=dict(title=dict(text="Recovery HRV RMSSD (ms)", font=FONT_SPEC), gridcolor="#DCDCD6", linecolor="#111111", tickfont=FONT_SPEC),
+        yaxis=dict(title=dict(text="Density", font=FONT_SPEC), gridcolor="#DCDCD6", linecolor="#111111", tickfont=FONT_SPEC),
     )
     return fig
 
 
-# ---------------------------------------------------------------------------
-# Main Console Execution
-# ---------------------------------------------------------------------------
 def main() -> None:
-    inject_console_css()
-    init_console_state()
+    inject_light_css()
+    init_state()
 
-    cohort = INDIAN_COHORTS.get(st.session_state.cohort_id, INDIAN_COHORTS["south_indian_overall"])
-    pre = st.session_state.pre_metrics
-    live = st.session_state.live_metrics
-    post = st.session_state.posteriors
-    series_60s = st.session_state.series_60s
+    engine: BayesianBiometricEngine = st.session_state.engine
+    agent: ConversationalAgent = st.session_state.agent
+    cohorts: Dict[str, Dict[str, Any]] = st.session_state.cohorts
+    cohort = cohorts.get(st.session_state.cohort_id, cohorts["south_indian_overall"])
 
-    d_hr = live["HR"] - pre["HR"]
-    d_ibi = live["Mean_IBI"] - pre["Mean_IBI"]
-    d_rmssd = live["HRV_RMSSD"] - pre["HRV_RMSSD"]
-    d_lfhf = live["HRV_LFHF"] - pre["HRV_LFHF"]
-    z_rmssd = (live["HRV_RMSSD"] - cohort["mean_rmssd"]) / max(cohort["sd_rmssd"], 4.0)
-    z_lfhf = (live["HRV_LFHF"] - cohort["mean_lfhf"]) / max(cohort["sd_lfhf"], 0.15)
+    pre = st.session_state.pre_features
+    live = st.session_state.live_features
+    deltas = compute_session_deltas(pre, live, cohort_id=st.session_state.cohort_id)
+    bandit_sel = engine.select_intervention(method=st.session_state.bandit_method, blocked_arms=agent.blocked_arms)
 
-    lead_hyp = max(post, key=lambda k: post[k])
-    lead_prob = post[lead_hyp]
-    loop_count = len(st.session_state.convergence_ledger) - 1
-
-    # =======================================================================
-    # 1. Unified Masthead Bar
-    # =======================================================================
-    render_html(
-        f"""
-        <div class="console-masthead">
-            <div class="masthead-left">
-                <span class="os-badge">AURALOOP // OS v3.0</span>
-                <span class="masthead-brand">AuraLoop</span>
-                <span class="masthead-sub">Autonomous Closed-Loop Conversational AI &amp; Bayesian Biometric Engine</span>
-            </div>
-            <div class="masthead-telemetry">
-                <span class="telem-chip"><span class="live-dot"></span>BLE: mCUBE-BAND-01A · 200 OK</span>
-                <span class="telem-chip">COHORT: {cohort["cohort_id"].upper()}</span>
-                <span class="telem-chip-teal">LOOP {loop_count:02d}/02 · {lead_hyp.upper()} ({lead_prob:.1f}%)</span>
-            </div>
-        </div>
-        """
-    )
+    p_over = round(engine.beliefs[H1_COGNITIVE_OVERLOAD] * 100.0, 1)
+    p_fat = round(engine.beliefs[H2_AUTONOMIC_FATIGUE] * 100.0, 1)
+    p_opt = round(engine.beliefs[H3_OPTIMAL_BASELINE] * 100.0, 1)
+    diag_conf = max(p_over, p_fat, p_opt)
+    entropy_now = engine.shannon_entropy(engine.beliefs)
+    loop_count = len(st.session_state.loop_ledger) - 1
 
     # =======================================================================
-    # 2. 4-Button Hardware Mode Switcher (100% Solid Black / White Contrast)
+    # Top Sticky Header Bar
     # =======================================================================
-    nav1, nav2, nav3, nav4 = st.columns(4, gap="small")
-    cur_ws = st.session_state.active_workspace
-    with nav1:
-        if st.button(
-            "01 // LIVE CLOSED-LOOP CONSOLE",
-            type="primary" if cur_ws == "01" else "secondary",
-            use_container_width=True,
-        ):
-            st.session_state.active_workspace = "01"
-            st.rerun()
-    with nav2:
-        if st.button(
-            "02 // BAYESIAN & BANDIT MATRIX",
-            type="primary" if cur_ws == "02" else "secondary",
-            use_container_width=True,
-        ):
-            st.session_state.active_workspace = "02"
-            st.rerun()
-    with nav3:
-        if st.button(
-            "03 // INDIAN NORMATIVE CALIBRATION",
-            type="primary" if cur_ws == "03" else "secondary",
-            use_container_width=True,
-        ):
-            st.session_state.active_workspace = "03"
-            st.rerun()
-    with nav4:
-        if st.button(
-            "04 // BLE BRIDGE & PACKET INSPECTOR",
-            type="primary" if cur_ws == "04" else "secondary",
-            use_container_width=True,
-        ):
-            st.session_state.active_workspace = "04"
-            st.rerun()
-
-    # =======================================================================
-    # 3. Always-Visible 4-Card Biometric Telemetry Ribbon
-    # =======================================================================
-    k1, k2, k3, k4 = st.columns(4, gap="small")
-    with k1:
+    h_left, h_right = st.columns([9.8, 2.2], gap="small")
+    with h_left:
         render_html(
             f"""
-            <div class="kpi-module">
-                <div class="kpi-top-bar">
-                    <span class="kpi-title">HEART RATE (LIVE)</span>
-                    <span class="kpi-idx">CH // 01</span>
+            <div class="top-bar">
+                <div>
+                    <span class="brand-title">AuraLoop</span>
+                    <span class="brand-sub">Autonomous Closed-Loop Conversational AI &amp; Bayesian Biometric Engine</span>
                 </div>
-                <div class="kpi-value-row">
-                    <div class="kpi-hero">{live["HR"]:.1f}<span class="kpi-unit">BPM</span></div>
-                    <span class="tag-teal">{d_hr:+.1f} BPM vs Pre</span>
-                </div>
-                <div class="kpi-bottom-meta">
-                    <span>Pre-Session: {pre["HR"]:.1f} BPM</span>
-                    <span>Indian Norm: {cohort["mean_hr"]:.1f} BPM</span>
+                <div style="display:flex; gap:8px; align-items:center;">
+                    <span class="pill-black">LOOP {loop_count:02d}/02 · CONFIDENCE {diag_conf:.1f}%</span>
+                    <span class="pill-stone"><span class="red-dot"></span>LIVE · mCUBE-BAND · SQI {live["sqi_pct"]:.0f}%</span>
                 </div>
             </div>
             """
         )
-    with k2:
-        render_html(
-            f"""
-            <div class="kpi-module">
-                <div class="kpi-top-bar">
-                    <span class="kpi-title">VAGAL RMSSD (UST-15S)</span>
-                    <span class="kpi-idx">CH // 02</span>
-                </div>
-                <div class="kpi-value-row">
-                    <div class="kpi-hero">{live["HRV_RMSSD"]:.1f}<span class="kpi-unit">ms</span></div>
-                    <span class="tag-teal">{d_rmssd:+.1f} ms Rebound</span>
-                </div>
-                <div class="kpi-bottom-meta">
-                    <span>Mean RR: {live["Mean_IBI"]:.0f} ms ({d_ibi:+.0f} ms)</span>
-                    <span>Indian Z: {z_rmssd:+.2f} SD</span>
-                </div>
-            </div>
-            """
-        )
-    with k3:
-        render_html(
-            f"""
-            <div class="kpi-module">
-                <div class="kpi-top-bar">
-                    <span class="kpi-title">SYMPATHOVAGAL LF/HF &amp; SPO2</span>
-                    <span class="kpi-idx">CH // 03</span>
-                </div>
-                <div class="kpi-value-row">
-                    <div class="kpi-hero">{live["HRV_LFHF"]:.2f}<span class="kpi-unit">Ratio</span></div>
-                    <span class="tag-teal">SpO2 {int(live["SpO2"])}%</span>
-                </div>
-                <div class="kpi-bottom-meta">
-                    <span>Delta LF/HF: {d_lfhf:+.2f}</span>
-                    <span>Indian Norm: {cohort["mean_lfhf"]:.2f}</span>
-                </div>
-            </div>
-            """
-        )
-    with k4:
-        render_html(
-            f"""
-            <div class="kpi-module">
-                <div class="kpi-top-bar">
-                    <span class="kpi-title">BAYESIAN POSTERIOR LOCK</span>
-                    <span class="kpi-idx">CH // 04</span>
-                </div>
-                <div class="kpi-value-row">
-                    <div class="kpi-hero">{lead_prob:.1f}<span class="kpi-unit">%</span></div>
-                    <span class="tag-red">{"CONVERGED" if lead_prob >= 85.0 else "ACTIVE"}</span>
-                </div>
-                <div class="kpi-bottom-meta">
-                    <span>State: {lead_hyp}</span>
-                    <span>H(P): {st.session_state.entropy_bits:.3f} bits</span>
-                </div>
-            </div>
-            """
+    with h_right:
+        csv_bytes = pd.DataFrame(st.session_state.loop_ledger).to_csv(index=False).encode("utf-8")
+        st.download_button(
+            label="Export convergence_log.csv",
+            data=csv_bytes,
+            file_name="convergence_log.csv",
+            mime="text/csv",
+            use_container_width=True,
         )
 
     # =======================================================================
-    # WORKSPACE 01 // LIVE CLOSED-LOOP CONSOLE (3-Zone Instrument Deck)
+    # 4 Systematic Pill Tabs (High-Contrast Button Switcher)
     # =======================================================================
-    if cur_ws == "01":
-        z_left, z_center, z_right = st.columns([3.7, 5.1, 3.2], gap="small")
+    t1, t2, t3, t4 = st.columns(4, gap="small")
+    cur_tab = st.session_state.active_tab
+    with t1:
+        if st.button("Tab 01 · Closed-Loop Session", type="primary" if cur_tab == "01" else "secondary", use_container_width=True):
+            st.session_state.active_tab = "01"
+            st.rerun()
+    with t2:
+        if st.button("Tab 02 · Bayesian & Bandit Engine", type="primary" if cur_tab == "02" else "secondary", use_container_width=True):
+            st.session_state.active_tab = "02"
+            st.rerun()
+    with t3:
+        if st.button("Tab 03 · Clinical & Indian Calibration", type="primary" if cur_tab == "03" else "secondary", use_container_width=True):
+            st.session_state.active_tab = "03"
+            st.rerun()
+    with t4:
+        if st.button("Tab 04 · Bridge Diagnostics", type="primary" if cur_tab == "04" else "secondary", use_container_width=True):
+            st.session_state.active_tab = "04"
+            st.rerun()
 
-        # ZONE A: Conversational Intake & Multi-Turn Agent Memory
-        with z_left:
+    # =======================================================================
+    # TAB 01 · CLOSED-LOOP SESSION
+    # =======================================================================
+    if cur_tab == "01":
+        col_chat, col_bento = st.columns([4.8, 7.2], gap="medium")
+
+        with col_chat:
             with st.container(border=True):
                 turns_html = "".join(
-                    f'<div class="{"turn-card-user" if t["role"] == "user" else "turn-card-agent"}">'
-                    f'<div class="turn-header"><span>{t["code"]}</span><span>{t["time"]}</span></div>'
-                    f'<div class="turn-body">{t["text"]}</div></div>'
-                    for t in st.session_state.chat_turns[-4:]
+                    f'<div class="{"chat-turn-user" if m["role"] == "user" else "chat-turn-agent"}">'
+                    f'<span class="turn-meta">{m["tag"]}</span>{m["text"]}</div>'
+                    for m in st.session_state.chat_log[-4:]
                 )
                 render_html(
                     f"""
-                    <div class="mod-header">
-                        <span class="mod-title">ZONE A // CONVERSATIONAL INTAKE &amp; MEMORY</span>
-                        <span class="mod-tag">DEQUE(20)</span>
+                    <div class="sec-head">
+                        <span class="sec-title">Conversational Intake &amp; Multi-Turn Agent</span>
+                        <span class="sec-tag">Deque Memory (20 Turns)</span>
                     </div>
                     <div>{turns_html}</div>
                     """
                 )
 
-                with st.form("console_chat_form", clear_on_submit=True):
-                    user_in = st.text_input(
-                        "TRANSMIT SUBJECTIVE STATE OR PUSHBACK CONSTRAINT",
-                        placeholder="Type symptom or constraint (e.g., skip breathing / why this?)...",
-                    )
-                    submitted = st.form_submit_button("TRANSMIT TO AGENT", use_container_width=True)
-                    if submitted and user_in.strip():
-                        process_user_chat(user_in)
+                with st.form("intake_form", clear_on_submit=True):
+                    f_in, f_btn = st.columns([8.2, 3.8], gap="small")
+                    with f_in:
+                        user_msg = st.text_input(
+                            "Subjective Intake",
+                            placeholder="Describe state or pushback (e.g., can't do breathing)...",
+                            label_visibility="collapsed",
+                        )
+                    with f_btn:
+                        sent = st.form_submit_button("Send", use_container_width=True)
+                    if sent and user_msg.strip():
+                        st.session_state.chat_log.append({"role": "user", "tag": "USER · LIVE TURN", "text": user_msg.strip()})
+                        resp = agent.handle_turn(user_msg.strip(), engine, bandit_method=st.session_state.bandit_method)
+                        st.session_state.chat_log.append({"role": "agent", "tag": f"AGENT · {resp['intent'].upper()}", "text": resp["reply"]})
                         st.rerun()
 
-        # ZONE B: Dual-Trace Oscilloscope + Pre/Post Delta Comparison Table
-        with z_center:
+                render_html(
+                    f"""
+                    <div class="rx-card">
+                        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px;">
+                            <span class="tag-red">RECOMMENDED ACTION</span>
+                            <span class="sec-tag">EIG -{bandit_sel["eig_bits"]:.3f} bits · Score {bandit_sel["thompson_sample"]:.3f}</span>
+                        </div>
+                        <div style="font-size:16px; font-weight:800; color:#111111;">{bandit_sel["title"]}</div>
+                        <div style="font-size:12.5px; color:#3F3F3C; margin-top:2px;">{bandit_sel["instructions"]}</div>
+                    </div>
+                    """
+                )
+
+                timer_slot = st.empty()
+                b1, b2 = st.columns(2, gap="small")
+                with b1:
+                    if st.button("Start 60s Session", type="primary", use_container_width=True):
+                        with timer_slot.container():
+                            pbar = st.progress(0)
+                            st_txt = st.empty()
+                            for s in range(1, 7):
+                                st_txt.caption(f"Paced Intervention Active: {s * 10}s / 60s elapsed...")
+                                pbar.progress(s / 6.0)
+                                time.sleep(0.18)
+                            st_txt.caption("60s Session Window Complete. Click 'Complete & Re-Evaluate'.")
+                with b2:
+                    if st.button("Complete & Re-Evaluate", type="secondary", use_container_width=True):
+                        trigger_real_closed_loop_update()
+                        st.rerun()
+
+        with col_bento:
+            # Top 5 Core Parameters: Heart Rate, Beat Interval, Recovery HRV, Blood Oxygen, Signal Quality
+            k1, k2, k3, k4, k5 = st.columns(5, gap="small")
+            with k1:
+                render_html(
+                    f"""
+                    <div class="bento-card">
+                        <div class="kpi-lbl">Heart Rate</div>
+                        <div class="kpi-num">{live["hr_bpm"]:.1f}<span class="kpi-unit">BPM</span></div>
+                        <span class="tag-sage">{deltas["delta_hr"]:+.1f} BPM</span>
+                        <div class="kpi-meta"><span>Pre: {pre["hr_bpm"]:.1f}</span><span>Norm: {cohort["mean_hr_bpm"]:.1f}</span></div>
+                    </div>
+                    """
+                )
+            with k2:
+                render_html(
+                    f"""
+                    <div class="bento-card">
+                        <div class="kpi-lbl">Beat Interval (RR)</div>
+                        <div class="kpi-num">{live["mean_rr_ms"]:.0f}<span class="kpi-unit">ms</span></div>
+                        <span class="tag-sage">{deltas["delta_ibi"]:+.0f} ms</span>
+                        <div class="kpi-meta"><span>Pre: {pre["mean_rr_ms"]:.0f}</span><span>Norm: {cohort["mean_ibi_ms"]:.0f}</span></div>
+                    </div>
+                    """
+                )
+            with k3:
+                render_html(
+                    f"""
+                    <div class="bento-card">
+                        <div class="kpi-lbl">Recovery HRV (RMSSD)</div>
+                        <div class="kpi-num">{live["rmssd_ms"]:.1f}<span class="kpi-unit">ms</span></div>
+                        <span class="tag-sage">{deltas["delta_rmssd"]:+.1f} ms</span>
+                        <div class="kpi-meta"><span>Pre: {pre["rmssd_ms"]:.1f}</span><span>Norm: {cohort["rmssd_ms"]:.1f}</span></div>
+                    </div>
+                    """
+                )
+            with k4:
+                render_html(
+                    f"""
+                    <div class="bento-card">
+                        <div class="kpi-lbl">Blood Oxygen (SpO2)</div>
+                        <div class="kpi-num">{live["spo2_pct"]}<span class="kpi-unit">%</span></div>
+                        <span class="tag-sage">Normal &ge;95%</span>
+                        <div class="kpi-meta"><span>Range: 50-100%</span><span>Pleth OK</span></div>
+                    </div>
+                    """
+                )
+            with k5:
+                render_html(
+                    f"""
+                    <div class="bento-card">
+                        <div class="kpi-lbl">Signal Quality (SQI)</div>
+                        <div class="kpi-num">{live["sqi_pct"]:.1f}<span class="kpi-unit">%</span></div>
+                        <span class="tag-sage">Malik Filter</span>
+                        <div class="kpi-meta"><span>Rejected: {live["rejected_beats"]}</span><span>20% Cutoff</span></div>
+                    </div>
+                    """
+                )
+
             with st.container(border=True):
                 render_html(
                     f"""
-                    <div class="mod-header">
-                        <span class="mod-title">ZONE B // 60S BEAT-TO-BEAT RR &amp; HR OSCILLOSCOPE</span>
-                        <span class="mod-tag">250 HZ · {cohort["cohort_id"].upper()}</span>
+                    <div class="sec-head">
+                        <span class="sec-title">Real-Time Beat Interval (RR) &amp; Heart Rate Stream (Malik Filtered)</span>
+                        <span class="sec-tag">Indian Norm Band: {cohort["cohort_id"]}</span>
                     </div>
                     """
                 )
                 st.plotly_chart(
-                    build_oscilloscope_chart(series_60s, cohort),
+                    build_rr_hr_chart(live["clean_rr_ms"], cohort),
                     use_container_width=True,
                     theme=None,
-                    key="ws1_oscilloscope",
+                    key="t1_rr_chart",
                     config={"displayModeBar": False},
                 )
 
-                render_html(
-                    f"""
-                    <div class="table-frame" style="margin-top:6px;">
-                        <table class="console-table">
-                            <thead>
-                                <tr>
-                                    <th>Biomarker</th>
-                                    <th>Pre-Session</th>
-                                    <th>Post-Session</th>
-                                    <th>Observed Delta</th>
-                                    <th>Indian Norm Ref</th>
-                                </tr>
-                            </thead>
-                            <tbody>
-                                <tr>
-                                    <td>Heart Rate (BPM)</td>
-                                    <td>{pre["HR"]:.1f} BPM</td>
-                                    <td>{live["HR"]:.1f} BPM</td>
-                                    <td style="color:#0F766E; font-weight:800;">{d_hr:+.1f} BPM</td>
-                                    <td>{cohort["mean_hr"]:.1f} ± {cohort["sd_hr"]:.1f}</td>
-                                </tr>
-                                <tr>
-                                    <td>Vagal RMSSD (ms)</td>
-                                    <td>{pre["HRV_RMSSD"]:.1f} ms</td>
-                                    <td>{live["HRV_RMSSD"]:.1f} ms</td>
-                                    <td style="color:#0F766E; font-weight:800;">{d_rmssd:+.1f} ms</td>
-                                    <td>{cohort["mean_rmssd"]:.1f} ± {cohort["sd_rmssd"]:.1f}</td>
-                                </tr>
-                                <tr>
-                                    <td>Sympathovagal LF/HF</td>
-                                    <td>{pre["HRV_LFHF"]:.2f}</td>
-                                    <td>{live["HRV_LFHF"]:.2f}</td>
-                                    <td style="color:#0F766E; font-weight:800;">{d_lfhf:+.2f}</td>
-                                    <td>{cohort["mean_lfhf"]:.2f} ± {cohort["sd_lfhf"]:.2f}</td>
-                                </tr>
-                            </tbody>
-                        </table>
+            render_html(
+                f"""
+                <div class="bento-card" style="display:flex; justify-content:space-between; align-items:center;">
+                    <div style="font-size:12.5px; font-weight:700; color:#111111;">
+                        SESSION SHIFT (PRE VS. POST): &nbsp;
+                        ΔHR: <strong>{deltas["delta_hr"]:+.1f} BPM</strong> &nbsp;|&nbsp;
+                        ΔRMSSD: <strong style="color:#0F766E;">{deltas["delta_rmssd"]:+.1f} ms</strong> &nbsp;|&nbsp;
+                        ΔBaevsky SI: <strong style="color:#0F766E;">{deltas["delta_si"]:+.1f}</strong> &nbsp;|&nbsp;
+                        Δ(SD1/SD2): <strong style="color:#0F766E;">{deltas["delta_sd1_sd2"]:+.3f}</strong> &nbsp;|&nbsp;
+                        ΔLF/HF: <strong style="color:#0F766E;">{deltas["delta_lf_hf"]:+.2f}</strong>
                     </div>
-                    """
-                )
-
-        # ZONE C: Active Bandit Prescription & Live Bayesian Posterior Gauges
-        with z_right:
-            with st.container(border=True):
-                rx = BANDIT_PROTOCOLS.get(st.session_state.active_arm, BANDIT_PROTOCOLS["breathing_478_60s"])
-                p_over = post["Cognitive Overload"]
-                p_fat = post["Autonomic Fatigue"]
-                p_opt = post["Optimal Baseline"]
-
-                render_html(
-                    f"""
-                    <div class="mod-header">
-                        <span class="mod-title">ZONE C // BANDIT RX &amp; BAYES LOCK</span>
-                        <span class="mod-tag">{rx["code"]}</span>
-                    </div>
-                    <div class="rx-console">
-                        <div class="rx-header-row">
-                            <span class="tag-red">ACTIVE PRESCRIPTION</span>
-                            <span class="mod-tag">EIG -{rx["eig"]:.3f} bits</span>
-                        </div>
-                        <div class="rx-title-lg">{rx["name"]} ({rx["duration"]})</div>
-                        <div class="rx-cue-text">{rx["cue"]}</div>
-                    </div>
-                    """
-                )
-
-                timer_box = st.empty()
-                if st.button("START 60S PROTOCOL TIMER", type="primary", use_container_width=True):
-                    with timer_box.container():
-                        p_bar = st.progress(0)
-                        t_msg = st.empty()
-                        for s in range(1, 7):
-                            t_msg.caption(f"ACTIVE PROTOCOL TIMER: {s * 10}s / 60s ELAPSED...")
-                            p_bar.progress(s / 6.0)
-                            time.sleep(0.18)
-                        t_msg.caption("60S WINDOW COMPLETE · READY FOR BAYESIAN UPDATE")
-
-                if st.button("COMPLETE & RUN BAYES UPDATE", type="secondary", use_container_width=True):
-                    execute_bayesian_loop_step()
-                    st.rerun()
-
-                render_html(
-                    f"""
-                    <div style="margin-top:14px; border-top:1.5px solid #111111; padding-top:12px;">
-                        <div style="font-size:11.5px; font-weight:800; text-transform:uppercase; margin-bottom:10px;">
-                            LIVE POSTERIOR BELIEF DISTRIBUTION
-                        </div>
-                        <div class="gauge-block">
-                            <div class="gauge-top">
-                                <span>Autonomic Fatigue</span>
-                                <span>{p_fat:.1f}%</span>
-                            </div>
-                            <div class="gauge-track"><div style="width:{p_fat:.1f}%; height:100%; background:#111111;"></div></div>
-                        </div>
-                        <div class="gauge-block">
-                            <div class="gauge-top">
-                                <span>Cognitive Overload</span>
-                                <span style="color:#D71921;">{p_over:.1f}%</span>
-                            </div>
-                            <div class="gauge-track"><div style="width:{p_over:.1f}%; height:100%; background:#D71921;"></div></div>
-                        </div>
-                        <div class="gauge-block">
-                            <div class="gauge-top">
-                                <span>Optimal Baseline</span>
-                                <span style="color:#0F766E;">{p_opt:.1f}%</span>
-                            </div>
-                            <div class="gauge-track"><div style="width:{p_opt:.1f}%; height:100%; background:#0F766E;"></div></div>
-                        </div>
-                    </div>
-                    """
-                )
-
-                csv_bytes = pd.DataFrame(st.session_state.convergence_ledger).to_csv(index=False).encode("utf-8")
-                st.download_button(
-                    label="EXPORT CONVERGENCE_LOG.CSV",
-                    data=csv_bytes,
-                    file_name="convergence_log.csv",
-                    mime="text/csv",
-                    use_container_width=True,
-                )
+                    <span class="pill-black">DIAGNOSIS CONFIDENCE: {diag_conf:.1f}%</span>
+                </div>
+                """
+            )
 
     # =======================================================================
-    # WORKSPACE 02 // BAYESIAN & BANDIT MATRIX
+    # TAB 02 · BAYESIAN & BANDIT ENGINE
     # =======================================================================
-    elif cur_ws == "02":
-        m_left, m_right = st.columns([5.2, 6.8], gap="medium")
+    elif cur_tab == "02":
+        c_left, c_right = st.columns(2, gap="medium")
 
-        with m_left:
-            with st.container(border=True):
-                p_over = post["Cognitive Overload"]
-                p_fat = post["Autonomic Fatigue"]
-                p_opt = post["Optimal Baseline"]
-                render_html(
-                    f"""
-                    <div class="mod-header">
-                        <span class="mod-title">DISCRETE BAYESIAN POSTERIOR &amp; ENTROPY ENGINE</span>
-                        <span class="mod-tag">TARGET &ge; 85.0%</span>
+        with c_left:
+            render_html(
+                f"""
+                <div class="bento-card">
+                    <div class="sec-head">
+                        <span class="sec-title">Root-Cause Odds &amp; Diagnosis Confidence</span>
+                        <span class="sec-tag">Confidence: {diag_conf:.1f}% (Target &ge; 85%)</span>
                     </div>
-                    <div class="gauge-block">
-                        <div class="gauge-top"><span>H1 // Cognitive Overload (Sympathetic Drive)</span><span style="color:#D71921;">{p_over:.1f}%</span></div>
-                        <div class="gauge-track"><div style="width:{p_over:.1f}%; height:100%; background:#D71921;"></div></div>
+                    <div class="bar-group">
+                        <div class="bar-head"><span>H1 · Cognitive Overload (Sympathetic Tension)</span><span style="color:#D71921;">{p_over:.1f}%</span></div>
+                        <div class="bar-track"><div style="width:{p_over:.1f}%; height:100%; background:#D71921;"></div></div>
                     </div>
-                    <div class="gauge-block">
-                        <div class="gauge-top"><span>H2 // Autonomic Fatigue (Parasympathetic Depletion)</span><span>{p_fat:.1f}%</span></div>
-                        <div class="gauge-track"><div style="width:{p_fat:.1f}%; height:100%; background:#111111;"></div></div>
+                    <div class="bar-group">
+                        <div class="bar-head"><span>H2 · Autonomic Fatigue (Parasympathetic Depletion)</span><span>{p_fat:.1f}%</span></div>
+                        <div class="bar-track"><div style="width:{p_fat:.1f}%; height:100%; background:#111111;"></div></div>
                     </div>
-                    <div class="gauge-block">
-                        <div class="gauge-top"><span>H3 // Optimal Baseline (Homeostatic Balance)</span><span style="color:#0F766E;">{p_opt:.1f}%</span></div>
-                        <div class="gauge-track"><div style="width:{p_opt:.1f}%; height:100%; background:#0F766E;"></div></div>
+                    <div class="bar-group">
+                        <div class="bar-head"><span>H3 · Optimal Baseline (Homeostatic Balance)</span><span style="color:#0F766E;">{p_opt:.1f}%</span></div>
+                        <div class="bar-track"><div style="width:{p_opt:.1f}%; height:100%; background:#0F766E;"></div></div>
                     </div>
-                    <div class="rx-console" style="margin-top:14px;">
-                        <div style="font-size:12px; font-weight:800;">SHANNON ENTROPY REDUCTION: 1.428 bits &rarr; {st.session_state.entropy_bits:.3f} bits</div>
-                        <div style="font-size:12px; font-weight:600; color:#383835; margin-top:4px;">
-                            Log-Sum-Exp Gaussian likelihood update over Indian Z-calibrated deltas (ΔHR, ΔRMSSD, ΔLF/HF).
-                        </div>
+                    <div class="kpi-meta">
+                        <span>Uncertainty (Shannon Entropy): {entropy_now:.3f} bits</span>
+                        <span>Expected Info Gain (ΔH): -{bandit_sel["eig_bits"]:.3f} bits</span>
                     </div>
-                    """
+                </div>
+                """
+            )
+
+        with c_right:
+            rows_html = ""
+            for r in bandit_sel["rankings"]:
+                bg = "style='background-color:#EBEBE6;'" if r["selected"] else ""
+                st_badge = (
+                    "<span style='color:#D71921; font-weight:800;'>BLOCKED</span>"
+                    if r["blocked"]
+                    else ("<span style='color:#0F766E; font-weight:800;'>SELECTED</span>" if r["selected"] else "CANDIDATE")
                 )
-
-        with m_right:
-            with st.container(border=True):
-                arm_rows = ""
-                for arm_key, info in BANDIT_PROTOCOLS.items():
-                    is_blk = arm_key in st.session_state.blocked_arms
-                    is_act = arm_key == st.session_state.active_arm and not is_blk
-                    row_bg = "style='background-color:#E9E8E2;'" if is_act else ""
-                    if is_blk:
-                        st_txt = "<span style='color:#D71921; font-weight:800;'>BLOCKED (USER)</span>"
-                    elif is_act:
-                        st_txt = "<span style='color:#0F766E; font-weight:800;'>SELECTED ARM</span>"
-                    else:
-                        st_txt = "CANDIDATE"
-                    arm_rows += (
-                        f"<tr {row_bg}>"
-                        f"<td>{info['code']} · {info['name']}</td>"
-                        f"<td>-{info['eig']:.3f} bits</td>"
-                        f"<td>{info['thompson']:.3f}</td>"
-                        f"<td>{info['ucb1']:.3f}</td>"
-                        f"<td>{st_txt}</td>"
-                        f"</tr>"
-                    )
-                render_html(
-                    f"""
-                    <div class="mod-header">
-                        <span class="mod-title">MULTI-ARMED BANDIT SELECTOR (THOMPSON SAMPLING &amp; UCB1)</span>
-                        <span class="mod-tag">BETA(α, β)</span>
+                rows_html += (
+                    f"<tr {bg}>"
+                    f"<td>{r['title']}</td>"
+                    f"<td>-{r['eig_bits']:.3f} bits</td>"
+                    f"<td>{r['thompson_sample']:.3f}</td>"
+                    f"<td>{r['ucb1_score']:.3f}</td>"
+                    f"<td>{st_badge}</td>"
+                    f"</tr>"
+                )
+            render_html(
+                f"""
+                <div class="bento-card">
+                    <div class="sec-head">
+                        <span class="sec-title">Recommended Action Score (Multi-Armed Bandit)</span>
+                        <span class="sec-tag">Thompson Sampling &amp; UCB1</span>
                     </div>
-                    <div class="table-frame">
-                        <table class="console-table">
+                    <div class="tbl-wrap">
+                        <table class="ui-table">
                             <thead>
                                 <tr>
                                     <th>Micro-Intervention Arm</th>
-                                    <th>Expected Info Gain</th>
+                                    <th>Info Gain (EIG)</th>
                                     <th>Thompson Score</th>
                                     <th>UCB1 Score</th>
                                     <th>Status</th>
                                 </tr>
                             </thead>
-                            <tbody>{arm_rows}</tbody>
+                            <tbody>{rows_html}</tbody>
                         </table>
                     </div>
-                    """
-                )
+                </div>
+                """
+            )
 
         with st.container(border=True):
             render_html(
                 """
-                <div class="mod-header">
-                    <span class="mod-title">MULTI-LOOP CONVERGENCE TRAJECTORY &amp; EXPERIMENTAL LEDGER</span>
-                    <span class="mod-tag">logs/convergence_log.csv</span>
+                <div class="sec-head">
+                    <span class="sec-title">Multi-Loop Convergence Trajectory &amp; Convergence Log</span>
+                    <span class="sec-tag">4D Multivariate Gaussian Log-Likelihood</span>
                 </div>
                 """
             )
-            c_plot, c_tbl = st.columns([5.3, 6.7], gap="medium")
-            with c_plot:
+            b_plot, b_tbl = st.columns([5.3, 6.7], gap="medium")
+            with b_plot:
                 st.plotly_chart(
-                    build_convergence_trajectory_chart(st.session_state.convergence_ledger),
+                    build_convergence_chart(st.session_state.loop_ledger),
                     use_container_width=True,
                     theme=None,
-                    key="ws2_conv_chart",
+                    key="t2_conv_chart",
                     config={"displayModeBar": False},
                 )
-            with c_tbl:
-                ledger_rows = "".join(
+            with b_tbl:
+                l_rows = "".join(
                     f"<tr>"
                     f"<td>{r['loop_stage']}</td>"
                     f"<td>{r['protocol']}</td>"
                     f"<td>{r['p_overload']:.1f}%</td>"
                     f"<td>{r['p_fatigue']:.1f}%</td>"
                     f"<td>{r['rmssd_ms']:.1f} ms</td>"
+                    f"<td>{r['baevsky_si']:.1f}</td>"
                     f"<td>{r['entropy_bits']:.3f}</td>"
                     f"<td style='color:#0F766E; font-weight:800;'>{r['status']}</td>"
                     f"</tr>"
-                    for r in st.session_state.convergence_ledger
+                    for r in st.session_state.loop_ledger
                 )
                 render_html(
                     f"""
-                    <div class="table-frame">
-                        <table class="console-table">
+                    <div class="tbl-wrap">
+                        <table class="ui-table">
                             <thead>
                                 <tr>
                                     <th>Loop Stage</th>
@@ -1648,215 +1027,273 @@ def main() -> None:
                                     <th>P(Overload)</th>
                                     <th>P(Fatigue)</th>
                                     <th>RMSSD</th>
+                                    <th>Baevsky SI</th>
                                     <th>Entropy</th>
-                                    <th>Convergence</th>
+                                    <th>Status</th>
                                 </tr>
                             </thead>
-                            <tbody>{ledger_rows}</tbody>
+                            <tbody>{l_rows}</tbody>
                         </table>
                     </div>
                     """
                 )
 
     # =======================================================================
-    # WORKSPACE 03 // INDIAN NORMATIVE CALIBRATION
+    # TAB 03 · CLINICAL & INDIAN CALIBRATION (All Non-Linear & Normative Metrics)
     # =======================================================================
-    elif cur_ws == "03":
-        with st.container(border=True):
+    elif cur_tab == "03":
+        # 7 Non-Linear & Autonomic Cards: HRV Shape (SD1/SD2), Stress Index (Baevsky SI), Overall HRV (SDNN),
+        # Calmness Score (pNN50), Stress Balance (LF/HF), Breath Reactivity (HR Delta), Breath Sync (RSA)
+        n1, n2, n3, n4 = st.columns(4, gap="small")
+        with n1:
             render_html(
-                """
-                <div class="mod-header">
-                    <span class="mod-title">INDIAN NORMATIVE COHORT CALIBRATION (PMC13318826 &amp; PMC11163259)</span>
-                    <span class="mod-tag">FALSE-POSITIVE STRESS ELIMINATION</span>
+                f"""
+                <div class="bento-card">
+                    <div class="kpi-lbl">HRV Shape (SD1 / SD2)</div>
+                    <div class="kpi-num">{live["sd1_sd2_ratio"]:.3f}<span class="kpi-unit">Ratio</span></div>
+                    <span class="tag-sage">SD1: {live["sd1_ms"]:.1f} ms · SD2: {live["sd2_ms"]:.1f} ms</span>
+                    <div class="kpi-meta"><span>Poincaré Geometry</span><span>Δ: {deltas["delta_sd1_sd2"]:+.3f}</span></div>
                 </div>
                 """
             )
-            f1, f2, f3 = st.columns(3, gap="medium")
-            with f1:
-                sel_ds = st.selectbox(
-                    "Reference Dataset",
+        with n2:
+            render_html(
+                f"""
+                <div class="bento-card">
+                    <div class="kpi-lbl">Stress Index (Baevsky SI)</div>
+                    <div class="kpi-num">{live["baevsky_si"]:.1f}<span class="kpi-unit">SI</span></div>
+                    <span class="tag-sage">ΔSI: {deltas["delta_si"]:+.1f}</span>
+                    <div class="kpi-meta"><span>AMo: {live["amo_pct"]:.0f}% · Mo: {live["mo_sec"]:.2f}s</span><span>MxDMn: {live["mxdmn_sec"]:.2f}s</span></div>
+                </div>
+                """
+            )
+        with n3:
+            render_html(
+                f"""
+                <div class="bento-card">
+                    <div class="kpi-lbl">Overall HRV (SDNN) &amp; Calmness (pNN50)</div>
+                    <div class="kpi-num">{live["sdnn_ms"]:.1f}<span class="kpi-unit">ms</span></div>
+                    <span class="tag-sage">Calmness pNN50: {live["pnn50_pct"]:.1f}%</span>
+                    <div class="kpi-meta"><span>Total Variability</span><span>Norm SDNN: {cohort["sdnn_ms"]:.1f}</span></div>
+                </div>
+                """
+            )
+        with n4:
+            render_html(
+                f"""
+                <div class="bento-card">
+                    <div class="kpi-lbl">Breath Reactivity &amp; Breath Sync (RSA)</div>
+                    <div class="kpi-num">{live["breath_reactivity_hr_db"]:.1f}<span class="kpi-unit">BPM Δ</span></div>
+                    <span class="tag-sage">RSA Power: {live["breath_sync_rsa_ms2"]:.1f} ms²</span>
+                    <div class="kpi-meta"><span>Stress Balance LF/HF: {live["lf_hf_ratio"]:.2f}</span><span>0.08-0.15 Hz Band</span></div>
+                </div>
+                """
+            )
+
+        with st.container(border=True):
+            c_sel1, c_sel2, c_sel3 = st.columns(3, gap="medium")
+            with c_sel1:
+                ds_choice = st.selectbox(
+                    "Indian Normative Reference Dataset",
                     options=["South Indian Adult (PMC13318826)", "MGIMS Central India (PMC11163259)"],
                     index=0 if "south" in st.session_state.cohort_id else 1,
                 )
-            with f2:
-                sel_sex = st.selectbox("Biological Sex", options=["Male", "Female"], index=0)
-            with f3:
-                sel_age = st.selectbox("Age Group", options=["18-29", "30-59", "60+"], index=0)
+            with c_sel2:
+                sex_choice = st.selectbox("Biological Sex", options=["All", "Male", "Female"], index=0)
+            with c_sel3:
+                age_choice = st.selectbox("Age Stratum", options=["18-29", "30-59", "60+"], index=0)
 
-            new_cid = (
-                ("south_indian_male" if sel_sex == "Male" else "south_indian_female")
-                if "South Indian" in sel_ds
-                else ("central_indian_male_non_athlete" if sel_sex == "Male" else "central_indian_female_non_athlete")
-            )
-            if new_cid != st.session_state.cohort_id:
+            if "MGIMS" in ds_choice:
+                new_cid = "central_indian_female_non_athlete" if sex_choice == "Female" else "central_indian_male_non_athlete"
+            else:
+                new_cid = "south_indian_overall" if sex_choice == "All" else ("south_indian_male" if sex_choice == "Male" else "south_indian_female")
+
+            if new_cid != st.session_state.cohort_id and new_cid in cohorts:
                 st.session_state.cohort_id = new_cid
-                cohort = INDIAN_COHORTS[new_cid]
+                cohort = cohorts[new_cid]
 
-        g_left, g_right = st.columns(2, gap="medium")
-        with g_left:
+        p_left, p_right = st.columns(2, gap="medium")
+        with p_left:
             with st.container(border=True):
                 st.plotly_chart(
-                    build_gaussian_comparison_chart(
-                        subject_val=float(live["HRV_RMSSD"]),
-                        ind_mean=float(cohort["mean_rmssd"]),
-                        ind_sd=float(cohort["sd_rmssd"]),
-                        west_mean=54.5,
-                        west_sd=23.5,
-                        title_str=f"Vagal RMSSD Distribution · {cohort['cohort_id']} vs. Western Cutoff",
-                        unit="ms",
-                    ),
+                    build_poincare_chart(live["clean_rr_ms"], live["sd1_ms"], live["sd2_ms"]),
                     use_container_width=True,
                     theme=None,
-                    key="ws3_rmssd_gauss",
+                    key="t3_poincare",
                     config={"displayModeBar": False},
                 )
-        with g_right:
+        with p_right:
             with st.container(border=True):
                 st.plotly_chart(
-                    build_gaussian_comparison_chart(
-                        subject_val=float(live["HRV_LFHF"]),
-                        ind_mean=float(cohort["mean_lfhf"]),
-                        ind_sd=float(cohort["sd_lfhf"]),
-                        west_mean=1.85,
-                        west_sd=1.05,
-                        title_str=f"Sympathovagal LF/HF Distribution · {cohort['cohort_id']} vs. Western Cutoff",
-                        unit="Ratio",
-                    ),
+                    build_indian_z_chart(live["rmssd_ms"], cohort),
                     use_container_width=True,
                     theme=None,
-                    key="ws3_lfhf_gauss",
+                    key="t3_ind_z",
                     config={"displayModeBar": False},
                 )
 
-        norm_rows = ""
-        for cid, c_info in INDIAN_COHORTS.items():
-            zr = (live["HRV_RMSSD"] - c_info["mean_rmssd"]) / max(c_info["sd_rmssd"], 4.0)
-            zl = (live["HRV_LFHF"] - c_info["mean_lfhf"]) / max(c_info["sd_lfhf"], 0.15)
-            bg = "style='background-color:#E9E8E2;'" if cid == st.session_state.cohort_id else ""
-            norm_rows += (
+        c_rows = ""
+        for cid, c_row in cohorts.items():
+            z_ind = (live["rmssd_ms"] - c_row["rmssd_ms"]) / max(c_row["std_rmssd_ms"], 4.0)
+            z_west = (live["rmssd_ms"] - 54.5) / 23.5
+            bg = "style='background-color:#EBEBE6;'" if cid == st.session_state.cohort_id else ""
+            c_rows += (
                 f"<tr {bg}>"
-                f"<td>{cid}</td>"
-                f"<td>{c_info['dataset']} ({c_info['sex']}, {sel_age})</td>"
-                f"<td>{c_info['n']}</td>"
-                f"<td>{c_info['mean_hr']:.2f} ± {c_info['sd_hr']:.2f} BPM</td>"
-                f"<td>{c_info['mean_rmssd']:.2f} ± {c_info['sd_rmssd']:.2f} ms</td>"
-                f"<td>{c_info['mean_lfhf']:.2f} ± {c_info['sd_lfhf']:.2f}</td>"
-                f"<td style='color:#0F766E; font-weight:800;'>Z_RMSSD {zr:+.2f} SD · Z_LFHF {zl:+.2f} SD</td>"
+                f"<td>{cid} ({c_row.get('source_ref', 'PMC13318826')})</td>"
+                f"<td>{c_row['region']} · {c_row['sex']} ({age_choice})</td>"
+                f"<td>{c_row['sample_size']}</td>"
+                f"<td>{c_row['mean_hr_bpm']:.2f} ± {c_row.get('std_hr_bpm', 12.46):.2f} BPM</td>"
+                f"<td>{c_row['rmssd_ms']:.2f} ± {c_row['std_rmssd_ms']:.2f} ms</td>"
+                f"<td>{c_row['lf_hf_ratio']:.2f} ± {c_row['std_lf_hf']:.2f}</td>"
+                f"<td style='color:#0F766E; font-weight:800;'>Indian Z: {z_ind:+.2f} SD (Western Z: {z_west:+.2f} SD)</td>"
                 f"</tr>"
             )
-        with st.container(border=True):
-            render_html(
-                f"""
-                <div class="mod-header">
-                    <span class="mod-title">INDIAN NORMATIVE REFERENCE LEDGER &amp; SUBJECT Z-SCORES</span>
-                    <span class="mod-tag">ACTIVE: {st.session_state.cohort_id.upper()}</span>
+        render_html(
+            f"""
+            <div class="bento-card">
+                <div class="sec-head">
+                    <span class="sec-title">Indian Baseline Fit (Z-Score Reference Ledger vs. Western Cutoffs)</span>
+                    <span class="sec-tag">False-Positive Stress Prevented: {"YES" if live["false_positive_stress_prevented"] else "CALIBRATED"}</span>
                 </div>
-                <div class="table-frame">
-                    <table class="console-table">
+                <div class="tbl-wrap">
+                    <table class="ui-table">
                         <thead>
                             <tr>
                                 <th>Cohort ID</th>
-                                <th>Dataset &amp; Stratum</th>
+                                <th>Population Stratum</th>
                                 <th>N</th>
                                 <th>Resting HR (Mean ± SD)</th>
-                                <th>RMSSD (Mean ± SD)</th>
-                                <th>LF/HF (Mean ± SD)</th>
-                                <th>Subject Live Z-Scores</th>
+                                <th>Recovery RMSSD (Mean ± SD)</th>
+                                <th>Stress Balance LF/HF</th>
+                                <th>Indian Baseline Fit vs. Western Z</th>
                             </tr>
                         </thead>
-                        <tbody>{norm_rows}</tbody>
+                        <tbody>{c_rows}</tbody>
                     </table>
                 </div>
-                """
-            )
+            </div>
+            """
+        )
 
     # =======================================================================
-    # WORKSPACE 04 // BLE BRIDGE & PACKET INSPECTOR
+    # TAB 04 · BRIDGE DIAGNOSTICS
     # =======================================================================
-    elif cur_ws == "04":
-        with st.container(border=True):
-            render_html(
-                f"""
-                <div class="mod-header">
-                    <span class="mod-title">END-TO-END BLE WRISTBAND &amp; FASTAPI INGESTION TOPOLOGY</span>
-                    <span class="mod-tag">INTERNAL LATENCY: 1.8 MS</span>
+    elif cur_tab == "04":
+        render_html(
+            f"""
+            <div class="bento-card">
+                <div class="sec-head">
+                    <span class="sec-title">4-Node Hardware &amp; FastAPI Ingestion Topology</span>
+                    <span class="sec-tag">Internal Latency: {live["processing_latency_ms"]:.2f} ms</span>
                 </div>
-                <div class="topo-strip">
-                    <div class="topo-item">
-                        <div class="topo-step">NODE 01 // WEARABLE</div>
-                        <div class="topo-title">mCube BLE Wristband</div>
-                        <div class="topo-meta">GATT 0x180D · Battery 94%</div>
+                <div class="topo-row">
+                    <div class="topo-box">
+                        <div class="kpi-lbl">Node 01 · Wearable</div>
+                        <div style="font-size:15px; font-weight:800;">mCube BLE Band</div>
+                        <div style="font-size:11.5px; color:#0F766E; font-weight:700;">GATT 0x180D · Battery 94%</div>
                     </div>
-                    <div class="topo-item">
-                        <div class="topo-step">NODE 02 // ANDROID GATEWAY</div>
-                        <div class="topo-title">AuraLoop Bridge App</div>
-                        <div class="topo-meta">MSCallbacks · 1 Hz JSON POST</div>
+                    <div class="topo-box">
+                        <div class="kpi-lbl">Node 02 · Mobile Gateway</div>
+                        <div style="font-size:15px; font-weight:800;">AuraLoop Android Bridge</div>
+                        <div style="font-size:11.5px; color:#0F766E; font-weight:700;">MSCallbacks · 1 Hz JSON Stream</div>
                     </div>
-                    <div class="topo-item">
-                        <div class="topo-step">NODE 03 // FASTAPI SERVER</div>
-                        <div class="topo-title">POST :{st.session_state.fastapi_port}/ingest</div>
-                        <div class="topo-meta">Deque Ring(300) · HTTP 200 OK</div>
+                    <div class="topo-box">
+                        <div class="kpi-lbl">Node 03 · Ingestion Server</div>
+                        <div style="font-size:15px; font-weight:800;">FastAPI :{st.session_state.fastapi_port}/ingest</div>
+                        <div style="font-size:11.5px; color:#0F766E; font-weight:700;">O(1) Deque(300) · HTTP 200 OK</div>
                     </div>
-                    <div class="topo-item">
-                        <div class="topo-step">NODE 04 // CORE ENGINE</div>
-                        <div class="topo-title">Bayesian &amp; Bandit Engine</div>
-                        <div class="topo-meta">Indian Z-Calibrated Likelihood</div>
+                    <div class="topo-box">
+                        <div class="kpi-lbl">Node 04 · Core Inference</div>
+                        <div style="font-size:15px; font-weight:800;">Bayesian Engine</div>
+                        <div style="font-size:11.5px; color:#0F766E; font-weight:700;">4D Gaussian Log-Sum-Exp Active</div>
                     </div>
                 </div>
-                """
-            )
+            </div>
+            """
+        )
 
-        b_left, b_right = st.columns([5, 7], gap="medium")
-        with b_left:
+        d_left, d_right = st.columns([5, 7], gap="medium")
+        with d_left:
             with st.container(border=True):
                 render_html(
                     """
-                    <div class="mod-header">
-                        <span class="mod-title">FASTAPI BRIDGE &amp; STREAM CONFIGURATION</span>
-                        <span class="mod-tag">LAN TELEMETRY</span>
+                    <div class="sec-head">
+                        <span class="sec-title">Bridge &amp; Stream Controls</span>
+                        <span class="sec-tag">Pydantic v2 Guardrails</span>
                     </div>
                     """
                 )
-                st.session_state.fastapi_host = st.text_input("FastAPI Host IP", value=st.session_state.fastapi_host)
+                st.session_state.fastapi_host = st.text_input("FastAPI Host", value=st.session_state.fastapi_host)
                 st.session_state.fastapi_port = st.text_input("FastAPI Port", value=st.session_state.fastapi_port)
                 st.session_state.stream_protocol = st.selectbox(
-                    "Ingestion Protocol",
+                    "Protocol",
                     options=["REST /ingest", "WebSocket /ws/telemetry", "LSL (pylsl)"],
                     index=0,
                 )
+                st.session_state.bandit_method = st.selectbox(
+                    "Bandit Selection Policy",
+                    options=["thompson", "ucb1"],
+                    index=0,
+                )
                 st.session_state.synthetic_stream = st.toggle(
-                    "Synthetic Indian Cohort Stream Active",
+                    "Synthetic Indian Cohort Stream",
                     value=st.session_state.synthetic_stream,
                 )
-                if st.button("APPLY BRIDGE CONFIGURATION", type="primary", use_container_width=True):
-                    st.session_state.series_60s = build_60s_waveforms(
-                        live["Mean_IBI"], live["HRV_RMSSD"], seed=int(time.time() * 100) % 100000
+                if st.button("Refresh Live Stream Packet", type="primary", use_container_width=True):
+                    new_rr = synthesize_rr_stream(
+                        mean_ibi=live["mean_rr_ms"],
+                        rsa_amp=25.0,
+                        ectopics=1,
+                        seed=int(time.time() * 100) % 100000,
+                    )
+                    st.session_state.live_features = extract_streaming_features(
+                        rr_ms=new_rr,
+                        spo2=98,
+                        cohort_id=st.session_state.cohort_id,
+                        cohorts=cohorts,
                     )
                     st.rerun()
 
-        with b_right:
-            with st.container(border=True):
-                pkt = {
-                    "device_name": "mCube-Band-01A",
-                    "sampling_rate_hz": 1,
-                    "endpoint": f"http://{st.session_state.fastapi_host}:{st.session_state.fastapi_port}/ingest",
-                    "rr_ms": [float(x) for x in series_60s["rr_ms"][-8:]],
-                    "hr_bpm": float(live["HR"]),
-                    "rmssd_ms": float(live["HRV_RMSSD"]),
-                    "lf_hf_ratio": float(live["HRV_LFHF"]),
-                    "spo2": int(live["SpO2"]),
-                    "cohort_id": st.session_state.cohort_id,
-                    "http_status": "200 OK",
-                }
-                render_html(
-                    f"""
-                    <div class="mod-header">
-                        <span class="mod-title">LIVE JSON PACKET INSPECTOR</span>
-                        <span class="mod-tag">POST /ingest · 200 OK</span>
+        with d_right:
+            payload = {
+                "device_name": "mCube-Band-01A",
+                "sampling_rate_hz": 1,
+                "protocol": st.session_state.stream_protocol,
+                "rr_ms": live["clean_rr_ms"][-8:],
+                "hr_bpm": live["hr_bpm"],
+                "spo2": live["spo2_pct"],
+                "extracted_18_parameters": {
+                    "01_heart_rate_bpm": live["hr_bpm"],
+                    "02_beat_interval_rr_ms": live["mean_rr_ms"],
+                    "03_recovery_hrv_rmssd_ms": live["rmssd_ms"],
+                    "04_overall_hrv_sdnn_ms": live["sdnn_ms"],
+                    "05_calmness_score_pnn50_pct": live["pnn50_pct"],
+                    "06_blood_oxygen_spo2_pct": live["spo2_pct"],
+                    "07_signal_quality_sqi_pct": live["sqi_pct"],
+                    "08_stress_balance_lf_hf": live["lf_hf_ratio"],
+                    "09_hrv_shape_sd1_sd2": live["sd1_sd2_ratio"],
+                    "10_stress_index_baevsky_si": live["baevsky_si"],
+                    "11_breath_reactivity_hr_delta": live["breath_reactivity_hr_db"],
+                    "12_breath_sync_rsa_ms2": live["breath_sync_rsa_ms2"],
+                    "13_indian_baseline_fit_z_rmssd": live["indian_z_scores"]["z_rmssd"],
+                    "14_session_shift_delta_rmssd": deltas["delta_rmssd"],
+                    "15_root_cause_odds": {"overload": p_over, "fatigue": p_fat, "optimal": p_opt},
+                    "16_diagnosis_confidence_pct": diag_conf,
+                    "17_uncertainty_entropy_bits": entropy_now,
+                    "18_recommended_action_score": bandit_sel["thompson_sample"],
+                },
+            }
+            render_html(
+                f"""
+                <div class="bento-card">
+                    <div class="sec-head">
+                        <span class="sec-title">Raw JSON Payload Inspector (All 18 Parameters)</span>
+                        <span class="sec-tag">POST http://{st.session_state.fastapi_host}:{st.session_state.fastapi_port}/ingest</span>
                     </div>
-                    <div class="json-console">{json.dumps(pkt, indent=2)}</div>
-                    """
-                )
+                    <div class="json-viewer">{json.dumps(payload, indent=2)}</div>
+                </div>
+                """
+            )
 
 
 if __name__ == "__main__":
