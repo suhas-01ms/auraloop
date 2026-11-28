@@ -407,7 +407,7 @@ def build_minimalist_hr_chart(p14: Dict[str, Any]) -> go.Figure:
     )
     fig.update_layout(
         height=280,
-        margin=dict(l=8, r=8, t=20, b=8),
+        margin=dict(l=54, r=16, t=24, b=46),
         paper_bgcolor="#FFFFFF",
         plot_bgcolor="#F6F6F3",
         font=font_s,

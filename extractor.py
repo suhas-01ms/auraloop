@@ -367,3 +367,5 @@ def extract_biometrics(
     if len(hr_pts) < 5:
         hr_pts = [78.0, 77.5, 78.2, 79.0, 77.8, 76.9, 76.2]
     return extract_14_parameters(hr_window=hr_pts, dt_sec=1.0)
+
+PARAMETER_14_KEYS = LOCKED_14_PARAMETER_KEYS
