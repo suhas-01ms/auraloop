@@ -7,36 +7,28 @@ from collections import deque
 from datetime import datetime, timezone
 from typing import Any, Deque, Dict, List, Optional, Tuple
 from bayes_engine import (
-    CANDIDATE_ARMS, CANONICAL_HYPOTHESES, H1_COGNITIVE_OVERLOAD, H2_AUTONOMIC_FATIGUE,
-    H3_OPTIMAL_BASELINE, HYPOTHESES, INTERVENTION_ALIAS_MAP, BayesianBiometricEngine,
+    H1_ACUTE_SYMPATHETIC_STRESS,
+    H2_AUTONOMIC_FATIGUE_DEPLETION,
+    H3_REGULATED_BASELINE,
+    HYPOTHESIS_IDS,
+    HYPOTHESIS_LABELS,
+    MICRO_INTERVENTIONS,
+    BayesianBiometricEngine,
 )
 
 MAX_USER_INPUT_CHARS = 1000
 
-INTAKE_KEYWORDS: Dict[str, List[str]] = {
-    H1_COGNITIVE_OVERLOAD: [
-        "overload", "wired", "stressed", "stress", "anxious", "anxiety", "racing",
-        "debugging", "coding", "deadline", "overwhelmed", "tense", "focus", "screen",
-        "eyes ache", "eye strain", "headache", "meeting", "frustrated",
-    ],
-    H2_AUTONOMIC_FATIGUE: [
-        "drained", "exhausted", "fatigue", "fatigued", "tired", "burnout", "sleepy",
-        "drowsy", "depleted", "sluggish", "heavy", "no energy", "poor sleep", "worn out",
-    ],
-    H3_OPTIMAL_BASELINE: ["good", "calm", "relaxed", "rested", "steady", "fine", "normal", "balanced"],
-}
-
 ARM_BLOCK_PATTERNS: Dict[str, List[str]] = {
-    "box_breathing_60s": [r"\bno breath", r"\bcan'?t.*breath", r"\bdon'?t.*breath", r"\bskip.*breath", r"\bno box"],
-    "breathing_478_60s": [r"\bno breath", r"\bcan'?t.*breath", r"\bdon'?t.*breath", r"\bskip.*breath", r"\bno 4-7-8"],
+    "paced_breathing_478_60s": [r"\bno breath", r"\bcan'?t.*breath", r"\bskip.*breath", r"\bno 4-7-8", r"\bhold.*breath"],
+    "box_breathing_4444_60s": [r"\bno breath", r"\bcan'?t.*breath", r"\bskip.*breath", r"\bno box"],
     "visual_decompression_60s": [r"\bcan'?t close.*eye", r"\bno eyes", r"\bkeep.*eyes open", r"\bskip.*visual"],
-    "active_rest_60s": [r"\bcan'?t stand", r"\bcannot stand", r"\bno standing", r"\bstay seated", r"\bno stretch"],
+    "guided_muscular_rest_60s": [r"\bno muscular", r"\bskip.*muscular", r"\bno rest"],
 }
 
-CLARIFICATION_PATTERNS: List[str] = [r"\bwhy\b", r"\bhow does\b", r"\bexplain\b", r"\breason\b", r"\bwhy did you pick\b"]
-GENERIC_PUSHBACK_PATTERNS: List[str] = [r"\bgive me something else\b", r"\banother one\b", r"\bdifferent\b", r"\bswitch\b"]
+CLARIFICATION_PATTERNS: List[str] = [r"\bwhy\b", r"\bhow does\b", r"\bexplain\b", r"\breason\b", r"\bwhy this\b"]
+GENERIC_PUSHBACK_PATTERNS: List[str] = [r"\bsomething else\b", r"\banother\b", r"\bdifferent\b", r"\bswitch\b"]
 
-def sanitize_user_message(text: str) -> str:
+def sanitize_text(text: str) -> str:
     raw = str(text or "")[:MAX_USER_INPUT_CHARS]
     return "".join(ch for ch in raw if ch.isprintable() or ch in ("\n", "\t")).strip()
 
@@ -47,105 +39,142 @@ class ConversationalAgent:
         self.model = (model or "gpt-4o-mini").strip()
         self.memory: Deque[Dict[str, Any]] = deque(maxlen=20)
         self.blocked_arms: List[str] = []
-        self.last_prescribed_arm: Optional[str] = None
-
-    @property
-    def is_llm_active(self) -> bool:
-        return bool(self.api_key)
+        self.last_prescribed_arm: str = "paced_breathing_478_60s"
 
     def get_memory_list(self) -> List[Dict[str, Any]]:
         return list(self.memory)
 
     @staticmethod
-    def _normalize_priors(raw: Dict[str, Any]) -> Dict[str, float]:
-        scores = {h: max(float(raw.get(h, 1.0 / 3.0)), 0.04) for h in CANONICAL_HYPOTHESES}
-        tot = sum(scores.values())
-        norm = {h: round(scores[h] / tot, 4) for h in CANONICAL_HYPOTHESES}
-        res = round(1.0 - sum(norm.values()), 4)
-        top_k = max(CANONICAL_HYPOTHESES, key=lambda k: norm[k])
-        norm[top_k] = round(norm[top_k] + res, 4)
-        return {**norm, "H1_stress": norm[H1_COGNITIVE_OVERLOAD], "H2_fatigue": norm[H2_AUTONOMIC_FATIGUE], "H3_somatic": norm[H3_OPTIMAL_BASELINE]}
+    def infer_subjective_ratings_from_text(
+        user_text: str,
+        default_stress: float = 7.0,
+        default_relax: float = 4.0,
+    ) -> Tuple[float, float]:
+        text = sanitize_text(user_text).lower()
+        stress, relax = default_stress, default_relax
+        if any(k in text for k in ("stressed", "anxious", "racing", "panic", "deadline", "overwhelmed", "wired")):
+            stress, relax = 8.5, 2.8
+        elif any(k in text for k in ("drained", "exhausted", "fatigued", "tired", "burnout", "depleted", "heavy")):
+            stress, relax = 6.8, 2.5
+        elif any(k in text for k in ("calm", "relaxed", "good", "steady", "rested", "better")):
+            stress, relax = 2.5, 8.2
+        return stress, relax
 
-    def map_subjective_to_priors(self, user_text: str) -> Tuple[Dict[str, float], bool]:
-        text = sanitize_user_message(user_text).lower()
-        scores = {H1_COGNITIVE_OVERLOAD: 0.20, H2_AUTONOMIC_FATIGUE: 0.20, H3_OPTIMAL_BASELINE: 0.12}
-        matched = False
-        for hyp, kw_list in INTAKE_KEYWORDS.items():
-            for kw in kw_list:
-                if kw in text:
-                    scores[hyp] += 0.45
-                    matched = True
-        return self._normalize_priors(scores), matched
-
-    def _detect_pushback_and_clarification(self, user_text: str, current_arm: Optional[str]) -> Tuple[List[str], bool]:
-        text = sanitize_user_message(user_text).lower()
+    def _detect_pushback_and_clarification(self, user_text: str, current_arm: str) -> Tuple[List[str], bool]:
+        text = sanitize_text(user_text).lower()
         newly_blocked: List[str] = []
         for arm_id, patterns in ARM_BLOCK_PATTERNS.items():
             if any(re.search(pat, text) for pat in patterns) and arm_id not in newly_blocked:
                 newly_blocked.append(arm_id)
         if any(re.search(pat, text) for pat in GENERIC_PUSHBACK_PATTERNS):
-            target = INTERVENTION_ALIAS_MAP.get(current_arm or "", current_arm or "breathing_478_60s")
-            if target in CANDIDATE_ARMS and target not in newly_blocked:
-                newly_blocked.append(target)
+            if current_arm in MICRO_INTERVENTIONS and current_arm not in newly_blocked:
+                newly_blocked.append(current_arm)
         is_clarification = any(re.search(pat, text) for pat in CLARIFICATION_PATTERNS)
         return newly_blocked, is_clarification
 
-    def handle_turn(self, user_text: str, engine: BayesianBiometricEngine, bandit_method: str = "thompson") -> Dict[str, Any]:
-        safe_text = sanitize_user_message(user_text)
+    def handle_turn(
+        self,
+        user_text: str,
+        engine: BayesianBiometricEngine,
+        subjective_stress_rating: Optional[float] = None,
+        subjective_relaxation_rating: Optional[float] = None,
+        hr_deviation_bpm: float = 6.8,
+        hr_stability_pct: float = 89.5,
+        bandit_method: str = "thompson",
+    ) -> Dict[str, Any]:
+        safe_text = sanitize_text(user_text)
         self.memory.append({"role": "user", "text": safe_text, "timestamp": datetime.now(timezone.utc).isoformat()})
-        newly_blocked, is_clarification = self._detect_pushback_and_clarification(safe_text, current_arm=self.last_prescribed_arm or engine.last_selected_arm)
+
+        newly_blocked, is_clarification = self._detect_pushback_and_clarification(safe_text, self.last_prescribed_arm)
         for arm in newly_blocked:
             if arm not in self.blocked_arms:
                 self.blocked_arms.append(arm)
-        if len(self.blocked_arms) >= len(CANDIDATE_ARMS):
+        if len(self.blocked_arms) >= len(MICRO_INTERVENTIONS):
             self.blocked_arms = self.blocked_arms[-2:]
 
-        priors_updated = False
+        inferred_s, inferred_r = self.infer_subjective_ratings_from_text(safe_text)
+        s_val = subjective_stress_rating if subjective_stress_rating is not None else inferred_s
+        r_val = subjective_relaxation_rating if subjective_relaxation_rating is not None else inferred_r
+
         if engine.iteration == 0 and not newly_blocked and not is_clarification:
-            mapped_priors, matched = self.map_subjective_to_priors(safe_text)
-            if matched or len(self.memory) <= 2:
-                engine.set_priors(mapped_priors)
-                priors_updated = True
+            engine.set_priors_from_subjective(
+                subjective_stress_rating=s_val,
+                subjective_relaxation_rating=r_val,
+                hr_deviation_bpm=hr_deviation_bpm,
+                hr_stability_pct=hr_stability_pct,
+            )
 
         selection = engine.select_intervention(method=bandit_method, blocked_arms=self.blocked_arms)
         self.last_prescribed_arm = selection["intervention_id"]
-        lead_hyp = max(CANONICAL_HYPOTHESES, key=lambda h: engine.beliefs[h])
+        lead_hyp = max(HYPOTHESIS_IDS, key=lambda h: engine.beliefs[h])
         lead_prob = engine.beliefs[lead_hyp] * 100.0
         entropy_now = engine.shannon_entropy(engine.beliefs)
 
         if newly_blocked:
-            b_names = ", ".join(CANDIDATE_ARMS[a]["title"] for a in newly_blocked if a in CANDIDATE_ARMS)
-            reply = f"Constraint registered — excluded {b_names}. Re-querying the Multi-Armed Bandit ({selection['method'].upper()}), the next optimal protocol is {selection['title']} (Expected Info Gain: {selection['eig_bits']:.3f} bits). {selection['instructions']}"
+            b_names = ", ".join(MICRO_INTERVENTIONS[a]["title"] for a in newly_blocked if a in MICRO_INTERVENTIONS)
+            reply = (
+                f"Constraint registered — excluded {b_names}. Re-querying the Multi-Armed Bandit ({selection['method'].upper()}), "
+                f"pivoting to {selection['title']} (Expected Info Gain: -{selection['eig_bits']:.3f} bits). {selection['instructions']}"
+            )
             intent = "pushback_reroute"
         elif is_clarification:
-            reply = f"Referencing multi-turn memory: {HYPOTHESES[lead_hyp]} holds {lead_prob:.1f}% posterior probability (Shannon Entropy: {entropy_now:.3f} bits). {selection['title']} maximizes expected entropy reduction ({selection['eig_bits']:.3f} bits) across RMSSD, Baevsky SI, and Poincaré SD1/SD2."
+            reply = (
+                f"Referencing multi-turn memory: {HYPOTHESIS_LABELS[lead_hyp]} holds {lead_prob:.1f}% posterior probability "
+                f"(Shannon Entropy: {entropy_now:.3f} bits). {selection['title']} was selected because it maximizes expected "
+                f"entropy reduction (-{selection['eig_bits']:.3f} bits) across HR Deviation, HR Recovery Trend, and Response Latency."
+            )
             intent = "clarification"
         else:
-            reply = f"Mapped subjective intake to non-uniform Bayesian priors: {HYPOTHESES[lead_hyp]} leads at {lead_prob:.1f}% (Entropy: {entropy_now:.3f} bits). Prescribing {selection['title']} (EIG: {selection['eig_bits']:.3f} bits). {selection['instructions']}"
+            reply = (
+                f"Intake mapped (Subjective Stress {s_val:.1f}/10, Relaxation {r_val:.1f}/10, HR Deviation {hr_deviation_bpm:+.1f} BPM): "
+                f"{HYPOTHESIS_LABELS[lead_hyp]} leads at {lead_prob:.1f}% (Entropy: {entropy_now:.3f} bits). "
+                f"Prescribing {selection['title']} (EIG: -{selection['eig_bits']:.3f} bits). {selection['instructions']}"
+            )
             intent = "intake_prescription"
 
-        self.memory.append({"role": "agent", "text": reply, "timestamp": datetime.now(timezone.utc).isoformat(), "intent": intent, "prescribed_arm": selection["intervention_id"]})
+        self.memory.append({"role": "agent", "text": reply, "timestamp": datetime.now(timezone.utc).isoformat(), "intent": intent})
         return {
-            "reply": reply, "intent": intent, "priors": engine.posteriors, "priors_updated": priors_updated,
-            "prescribed_intervention": selection, "newly_blocked": newly_blocked,
-            "blocked_arms": list(self.blocked_arms), "memory_turns": len(self.memory),
-            "mode": "llm_configured" if self.is_llm_active else "deterministic_clinical",
+            "reply": reply,
+            "intent": intent,
+            "subjective_stress_rating": s_val,
+            "subjective_relaxation_rating": r_val,
+            "priors": dict(engine.beliefs),
+            "prescribed_intervention": selection,
+            "blocked_arms": list(self.blocked_arms),
+            "memory_turns": len(self.memory),
         }
 
-    def summarize_loop_update(self, update_result: Dict[str, Any], engine: BayesianBiometricEngine, bandit_method: str = "thompson") -> Dict[str, Any]:
-        d = update_result["deltas"]
+    def summarize_loop_update(
+        self,
+        update_result: Dict[str, Any],
+        engine: BayesianBiometricEngine,
+        bandit_method: str = "thompson",
+    ) -> Dict[str, Any]:
+        p14 = update_result["parameters_14"]
         top_hyp = update_result["top_hypothesis"]
+        top_label = update_result["top_hypothesis_label"]
         top_prob = update_result["top_probability"] * 100.0
         converged = update_result["converged"]
-        arm_title = CANDIDATE_ARMS.get(update_result["intervention_id"], CANDIDATE_ARMS["breathing_478_60s"])["title"]
+        arm_title = MICRO_INTERVENTIONS.get(update_result["intervention_id"], MICRO_INTERVENTIONS["paced_breathing_478_60s"])["title"]
 
         if converged:
-            reply = f"Loop {update_result['iteration']} complete ({arm_title}). Non-linear deltas: RMSSD {d['delta_rmssd']:+.1f} ms, Baevsky SI {d['delta_si']:+.1f}, SD1/SD2 {d['delta_sd1_sd2']:+.3f}, Breath Reactivity {d['delta_hr_db']:+.1f} BPM. Shannon Entropy dropped to {update_result['entropy_post']:.3f} bits. Diagnosis converged on {HYPOTHESES[top_hyp]} at {top_prob:.1f}% (>= 85.0%)."
+            reply = (
+                f"Loop {update_result['iteration']} complete ({arm_title}, Adherence {p14['intervention_adherence_pct']:.0f}%). "
+                f"Response Magnitude: {p14['response_magnitude_bpm']:+.1f} BPM, Response Latency: {p14['response_latency_sec']:.1f}s, "
+                f"HR Recovery Trend: {p14['hr_recovery_trend_bpm_min']:+.1f} BPM/min, HR Deviation: {p14['hr_deviation_bpm']:+.1f} BPM. "
+                f"Shannon Entropy dropped to {update_result['entropy_post']:.3f} bits. "
+                f"Root-cause converged on {top_label} at {top_prob:.1f}% (>= 85.0%)."
+            )
             next_rx = None
         else:
             next_rx = engine.select_intervention(method=bandit_method, blocked_arms=self.blocked_arms)
             self.last_prescribed_arm = next_rx["intervention_id"]
-            reply = f"Loop {update_result['iteration']} complete ({arm_title}). Deltas: RMSSD {d['delta_rmssd']:+.1f} ms, Baevsky SI {d['delta_si']:+.1f}, SD1/SD2 {d['delta_sd1_sd2']:+.3f}. {HYPOTHESES[top_hyp]} shifted to {top_prob:.1f}% (Entropy: {update_result['entropy_post']:.3f} bits). Prescribing Loop {update_result['iteration'] + 1}: {next_rx['title']} (EIG: {next_rx['eig_bits']:.3f} bits)."
+            reply = (
+                f"Loop {update_result['iteration']} complete ({arm_title}). Response Magnitude: {p14['response_magnitude_bpm']:+.1f} BPM, "
+                f"Latency: {p14['response_latency_sec']:.1f}s. {top_label} shifted to {top_prob:.1f}% "
+                f"(Entropy: {update_result['entropy_post']:.3f} bits). Prescribing Loop {update_result['iteration'] + 1}: "
+                f"{next_rx['title']} (EIG: -{next_rx['eig_bits']:.3f} bits)."
+            )
 
-        self.memory.append({"role": "agent", "text": reply, "timestamp": datetime.now(timezone.utc).isoformat(), "intent": "convergence" if converged else "revision"})
+        self.memory.append({"role": "agent", "text": reply, "timestamp": datetime.now(timezone.utc).isoformat()})
         return {"reply": reply, "converged": converged, "top_hypothesis": top_hyp, "top_probability": update_result["top_probability"], "next_prescription": next_rx}
