@@ -1,7 +1,13 @@
+﻿"""
+extractor.py
+Biosignal extraction engine built on NeuroKit2 + SciPy Welch spectral fallback.
+"""
+
 from __future__ import annotations
 
 import math
 import os
+import threading
 import warnings
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional, Sequence
@@ -13,12 +19,14 @@ from scipy.integrate import trapezoid
 from scipy.interpolate import CubicSpline
 from scipy.signal import find_peaks, welch
 
+from bayes_engine import sanitize_csv_field
+
 
 DEFAULT_FULL_LOG_PATH = os.path.join("logs", "full_70_hrv_features.csv")
+_HRV_CSV_LOCK = threading.Lock()
 
 
 def _safe_float(value: Any, default: float) -> float:
-    """Safely convert scalar/Series/ndarray values into a finite Python float."""
     try:
         if isinstance(value, (pd.Series, np.ndarray, list, tuple)):
             if len(value) == 0:
@@ -36,41 +44,32 @@ def compute_welch_spectral_hrv(
     ibi_ms: np.ndarray,
     fs_interp: float = 4.0,
 ) -> Dict[str, float]:
-    """
-    Fallback spectral HRV estimator using `scipy.signal.welch` on a uniformly
-    interpolated IBI time series (4 Hz default).
-
-    Bands:
-    - LF: 0.04 - 0.15 Hz
-    - HF: 0.15 - 0.40 Hz
-    - LF/HF: Sympathovagal balance ratio
-    """
     ibi_arr = np.asarray(ibi_ms, dtype=float).flatten()
     ibi_arr = ibi_arr[np.isfinite(ibi_arr) & (ibi_arr >= 300.0) & (ibi_arr <= 2000.0)]
 
     if len(ibi_arr) < 5:
         return {"HRV_LF": 350.0, "HRV_HF": 300.0, "HRV_LFHF": 1.167}
 
-    # Beat occurrence timestamps in seconds
     t_beats = np.cumsum(ibi_arr) / 1000.0
     t_beats = t_beats - t_beats[0]
+    for i in range(1, len(t_beats)):
+        if t_beats[i] <= t_beats[i - 1]:
+            t_beats[i] = t_beats[i - 1] + 1e-4
 
     total_dur = float(t_beats[-1])
     if total_dur < 3.0:
         return {"HRV_LF": 350.0, "HRV_HF": 300.0, "HRV_LFHF": 1.167}
 
-    t_uniform = np.arange(0.0, total_dur, 1.0 / fs_interp)
+    t_uniform = np.arange(0.0, total_dur, 1.0 / float(max(fs_interp, 1.0)))
     if len(t_uniform) < 12:
         return {"HRV_LF": 350.0, "HRV_HF": 300.0, "HRV_LFHF": 1.167}
 
-    # Cubic spline interpolation (linear fallback if strictly monotonic check fails)
     try:
         cs = CubicSpline(t_beats, ibi_arr, bc_type="natural")
         ibi_uniform = cs(t_uniform)
     except Exception:
         ibi_uniform = np.interp(t_uniform, t_beats, ibi_arr)
 
-    # Remove DC offset
     ibi_detrended = ibi_uniform - np.mean(ibi_uniform)
 
     nperseg = min(len(ibi_detrended), 256)
@@ -106,10 +105,10 @@ def compute_welch_spectral_hrv(
 
 
 def _compute_time_nonlinear_fallback(ibi_ms: np.ndarray) -> Dict[str, float]:
-    """Deterministic time-domain + Poincaré HRV fallback from clean IBI (ms)."""
     arr = np.asarray(ibi_ms, dtype=float).flatten()
+    arr = arr[np.isfinite(arr) & (arr >= 300.0) & (arr <= 2000.0)]
     if len(arr) < 2:
-        arr = np.array([800.0, 808.0, 794.0, 804.0], dtype=float)
+        arr = np.array([792.0, 804.0, 786.0, 798.0], dtype=float)
 
     mean_ibi = float(np.clip(np.mean(arr), 300.0, 2000.0))
     hr = 60000.0 / mean_ibi
@@ -134,11 +133,24 @@ def _compute_time_nonlinear_fallback(ibi_ms: np.ndarray) -> Dict[str, float]:
     }
 
 
-def _extract_peaks_from_ppg(ppg_signal: np.ndarray, sampling_rate: int) -> np.ndarray:
-    """Clean PPG signal with NeuroKit2 and detect systolic peaks with SciPy fallback."""
-    ppg_arr = np.asarray(ppg_signal, dtype=float).flatten()
-    ppg_arr = np.nan_to_num(ppg_arr, nan=0.0, posinf=0.0, neginf=0.0)
+def _clean_ppg_array(ppg_signal: np.ndarray) -> np.ndarray:
+    arr = np.asarray(ppg_signal, dtype=float).flatten().copy()
+    finite = np.isfinite(arr)
+    if not np.all(finite):
+        if np.any(finite):
+            idx = np.arange(len(arr))
+            arr[~finite] = np.interp(idx[~finite], idx[finite], arr[finite])
+        else:
+            arr = np.zeros_like(arr)
 
+    std = float(np.std(arr))
+    if std > 1e-9:
+        arr = (arr - float(np.mean(arr))) / std
+    return arr
+
+
+def _extract_peaks_from_ppg(ppg_signal: np.ndarray, sampling_rate: int) -> np.ndarray:
+    ppg_arr = _clean_ppg_array(ppg_signal)
     if len(ppg_arr) < sampling_rate * 2:
         raise ValueError("PPG window is too short (< 2 seconds) for peak extraction.")
 
@@ -150,6 +162,17 @@ def _extract_peaks_from_ppg(ppg_signal: np.ndarray, sampling_rate: int) -> np.nd
             peaks = np.asarray(info.get("PPG_Peaks", []), dtype=int)
     except Exception:
         peaks = np.array([], dtype=int)
+
+    if len(peaks) < max(4, int(len(ppg_arr) / sampling_rate * 0.4)):
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                _, info_inv = nk.ppg_process(-ppg_arr, sampling_rate=sampling_rate)
+                inv_peaks = np.asarray(info_inv.get("PPG_Peaks", []), dtype=int)
+                if len(inv_peaks) > len(peaks):
+                    peaks = inv_peaks
+        except Exception:
+            pass
 
     if len(peaks) < 4:
         try:
@@ -168,11 +191,18 @@ def _extract_peaks_from_ppg(ppg_signal: np.ndarray, sampling_rate: int) -> np.nd
 
 
 def _peaks_to_valid_ibi(peaks: np.ndarray, sampling_rate: int) -> np.ndarray:
-    """Convert peak indices into artifact-filtered IBI (ms) in [300, 2000] ms."""
     if len(peaks) < 2:
         return np.array([], dtype=float)
+
     raw_ibi = np.diff(peaks) / float(sampling_rate) * 1000.0
-    valid = raw_ibi[(raw_ibi >= 300.0) & (raw_ibi <= 2000.0)]
+    valid = raw_ibi[np.isfinite(raw_ibi) & (raw_ibi >= 300.0) & (raw_ibi <= 2000.0)]
+
+    if len(valid) >= 8:
+        med = float(np.median(valid))
+        filtered = valid[(valid >= 0.65 * med) & (valid <= 1.45 * med)]
+        if len(filtered) >= 5:
+            valid = filtered
+
     return valid
 
 
@@ -181,31 +211,33 @@ def _append_full_hrv_log(
     capture_label: str,
     window_start_ts: str,
     window_end_ts: str,
+    sampling_rate: int,
     window_beats: int,
     log_path: str,
 ) -> None:
-    """Append full ~70 NeuroKit2 HRV feature vector to CSV with schema alignment."""
     log_dir = os.path.dirname(log_path)
     if log_dir:
         os.makedirs(log_dir, exist_ok=True)
 
     row_df = hrv_df.copy()
     row_df.insert(0, "window_beats", int(window_beats))
-    row_df.insert(0, "window_end_ts", str(window_end_ts))
-    row_df.insert(0, "window_start_ts", str(window_start_ts))
-    row_df.insert(0, "capture_label", str(capture_label))
-    row_df.insert(0, "logged_at_utc", datetime.now(timezone.utc).isoformat())
+    row_df.insert(0, "sampling_rate_hz", int(sampling_rate))
+    row_df.insert(0, "window_end_ts", sanitize_csv_field(window_end_ts))
+    row_df.insert(0, "window_start_ts", sanitize_csv_field(window_start_ts))
+    row_df.insert(0, "capture_label", sanitize_csv_field(capture_label))
+    row_df.insert(0, "logged_at_utc", sanitize_csv_field(datetime.now(timezone.utc).isoformat()))
 
-    if os.path.exists(log_path) and os.path.getsize(log_path) > 0:
-        try:
-            existing_df = pd.read_csv(log_path)
-            combined_df = pd.concat([existing_df, row_df], ignore_index=True)
-            combined_df.to_csv(log_path, index=False)
-            return
-        except Exception:
-            pass
+    with _HRV_CSV_LOCK:
+        if os.path.exists(log_path) and os.path.getsize(log_path) > 0:
+            try:
+                existing_df = pd.read_csv(log_path)
+                combined_df = pd.concat([existing_df, row_df], ignore_index=True)
+                combined_df.to_csv(log_path, index=False)
+                return
+            except Exception:
+                pass
 
-    row_df.to_csv(log_path, index=False)
+        row_df.to_csv(log_path, index=False)
 
 
 def extract_biometrics(
@@ -218,26 +250,14 @@ def extract_biometrics(
     window_end_ts: Optional[str] = None,
     log_path: str = DEFAULT_FULL_LOG_PATH,
 ) -> Dict[str, float]:
-    """
-    Extract real-time HRV biomarkers from a primary 30-60s sliding window +
-    15s Ultra-Short-Term (UST-HRV) sub-buffer, logging all ~70 NeuroKit2
-    parameters to CSV.
-
-    Returns
-    -------
-    Dict[str, float]
-        Keys: Mean_IBI, HR, HRV_RMSSD, HRV_SDNN, HRV_LF, HRV_HF,
-              HRV_LFHF, HRV_CSI, HRV_CVI
-    """
     if ppg_signal is None and ibi_ms is None:
         raise ValueError("Provide either `ppg_signal` or `ibi_ms`.")
 
-    sr = int(sampling_rate)
+    sr = int(np.clip(sampling_rate, 50, 2000))
     now_iso = datetime.now(timezone.utc).isoformat()
     w_start = window_start_ts or now_iso
     w_end = window_end_ts or now_iso
 
-    # 1. Extract primary window peaks & IBI
     if ppg_signal is not None:
         primary_arr = np.asarray(ppg_signal, dtype=float).flatten()
         peaks_primary = _extract_peaks_from_ppg(primary_arr, sr)
@@ -246,19 +266,15 @@ def extract_biometrics(
         raw_ibi = np.asarray(ibi_ms, dtype=float).flatten()
         valid_ibi = raw_ibi[np.isfinite(raw_ibi) & (raw_ibi >= 300.0) & (raw_ibi <= 2000.0)]
         sr = 1000
-        peaks_primary = (
-            nk.intervals_to_peaks(valid_ibi, sampling_rate=sr)
-            if len(valid_ibi) >= 2
-            else np.array([], dtype=int)
-        )
 
     if len(valid_ibi) < 5:
-        fallback_ibi = valid_ibi if len(valid_ibi) >= 2 else np.array([800.0, 812.0, 792.0, 805.0, 798.0])
+        fallback_ibi = (
+            valid_ibi if len(valid_ibi) >= 2 else np.array([792.0, 804.0, 786.0, 798.0, 790.0])
+        )
         valid_ibi = np.resize(fallback_ibi, max(len(fallback_ibi), 12))
-        sr = 1000
-        peaks_primary = nk.intervals_to_peaks(valid_ibi, sampling_rate=sr)
 
-    # 2. Extract 15s Ultra-Short-Term (UST-HRV) RMSSD & SDNN
+    clean_peaks_1k = nk.intervals_to_peaks(valid_ibi, sampling_rate=1000)
+
     if ust_ppg_signal is not None and len(ust_ppg_signal) >= sr * 4:
         ust_peaks = _extract_peaks_from_ppg(np.asarray(ust_ppg_signal, dtype=float), sr)
         ust_ibi = _peaks_to_valid_ibi(ust_peaks, sr)
@@ -272,29 +288,27 @@ def extract_biometrics(
     if len(ust_ibi) < 3:
         ust_ibi = valid_ibi[-min(len(valid_ibi), 18) :]
 
-    # 3. Compute full ~70 NeuroKit2 HRV parameters on primary window
     hrv_df = pd.DataFrame()
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         try:
-            hrv_df = nk.hrv(peaks_primary, sampling_rate=sr, show=False)
+            hrv_df = nk.hrv(clean_peaks_1k, sampling_rate=1000, show=False)
         except Exception:
             parts = []
             for fn in (nk.hrv_time, nk.hrv_frequency, nk.hrv_nonlinear):
                 try:
-                    parts.append(fn(peaks_primary, sampling_rate=sr, show=False))
+                    parts.append(fn(clean_peaks_1k, sampling_rate=1000, show=False))
                 except Exception:
                     pass
             if parts:
                 hrv_df = pd.concat(parts, axis=1)
 
-    # Compute UST-HRV time-domain metrics via NeuroKit2 + deterministic fallback
     ust_hrv_df = pd.DataFrame()
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         try:
-            ust_peaks_clean = nk.intervals_to_peaks(ust_ibi, sampling_rate=1000)
-            ust_hrv_df = nk.hrv_time(ust_peaks_clean, sampling_rate=1000, show=False)
+            ust_peaks_1k = nk.intervals_to_peaks(ust_ibi, sampling_rate=1000)
+            ust_hrv_df = nk.hrv_time(ust_peaks_1k, sampling_rate=1000, show=False)
         except Exception:
             ust_hrv_df = pd.DataFrame()
 
@@ -318,7 +332,6 @@ def extract_biometrics(
             ]
         )
 
-    # 4. Resolve the 8+ real-time biomarkers with strict NaN/Inf/Welch defenses
     mean_ibi = _safe_float(hrv_df.get("HRV_MeanNN"), primary_fb["Mean_IBI"])
     mean_ibi = float(np.clip(mean_ibi, 300.0, 2000.0))
     hr = 60000.0 / mean_ibi
@@ -336,32 +349,22 @@ def extract_biometrics(
     if sdnn <= 0.0:
         sdnn = ust_fb["HRV_SDNN"]
 
-    # Frequency domain: use NeuroKit2 if valid and finite, else Welch spectral fallback
     nk_lf = _safe_float(hrv_df.get("HRV_LF"), float("nan"))
     nk_hf = _safe_float(hrv_df.get("HRV_HF"), float("nan"))
     nk_lfhf = _safe_float(hrv_df.get("HRV_LFHF"), float("nan"))
 
-    if not (math.isfinite(nk_lf) and nk_lf > 0.0):
-        lf = welch_fb["HRV_LF"]
-    else:
-        lf = nk_lf
-
-    if not (math.isfinite(nk_hf) and nk_hf > 0.0):
-        hf = welch_fb["HRV_HF"]
-    else:
-        hf = nk_hf
-
-    if not (math.isfinite(nk_lfhf) and nk_lfhf > 0.0):
-        lfhf = float(np.clip(lf / max(hf, 1e-6), 0.05, 25.0))
-    else:
+    lf = nk_lf if (math.isfinite(nk_lf) and nk_lf > 0.0) else welch_fb["HRV_LF"]
+    hf = nk_hf if (math.isfinite(nk_hf) and nk_hf > 0.0) else welch_fb["HRV_HF"]
+    if math.isfinite(nk_lfhf) and nk_lfhf > 0.0:
         lfhf = float(np.clip(nk_lfhf, 0.05, 25.0))
+    else:
+        lfhf = float(np.clip(lf / max(hf, 1e-6), 0.05, 25.0))
 
     csi = _safe_float(hrv_df.get("HRV_CSI"), primary_fb["HRV_CSI"])
     cvi = _safe_float(hrv_df.get("HRV_CVI"), primary_fb["HRV_CVI"])
     if csi <= 0.0 or csi > 15.0:
         csi = primary_fb["HRV_CSI"]
 
-    # Patch any NaN spectral fields into the logged ~70-feature row for clean downstream CSVs
     if "HRV_LF" not in hrv_df.columns or not math.isfinite(_safe_float(hrv_df.get("HRV_LF"), float("nan"))):
         hrv_df["HRV_LF"] = lf
     if "HRV_HF" not in hrv_df.columns or not math.isfinite(_safe_float(hrv_df.get("HRV_HF"), float("nan"))):
@@ -374,6 +377,7 @@ def extract_biometrics(
         capture_label=capture_label,
         window_start_ts=w_start,
         window_end_ts=w_end,
+        sampling_rate=sr,
         window_beats=len(valid_ibi) + 1,
         log_path=log_path,
     )
