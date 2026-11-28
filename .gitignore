@@ -3,3 +3,9 @@ __pycache__/
 *.pyc
 .env
 .DS_Store
+
+AuraLoopBridge/.gradle/
+AuraLoopBridge/**/build/
+AuraLoopBridge/.idea/
+AuraLoopBridge/local.properties
+!AuraLoopBridge/app/libs/*.aar
