@@ -1,4 +1,10 @@
-﻿"""
+from __future__ import annotations
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except Exception:
+    pass
+"""
 stream_ingest.py
 High-throughput telemetry receiver supporting:
 1. REST (POST /ingest)
@@ -7,7 +13,6 @@ High-throughput telemetry receiver supporting:
 4. Lab Streaming Layer (pylsl)
 5. Synthetic Wristband Streamer (Rest, Stress, Recovery)
 """
-from __future__ import annotations
 
 import json
 import math

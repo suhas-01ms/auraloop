@@ -1,9 +1,14 @@
-﻿"""
+from __future__ import annotations
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except Exception:
+    pass
+"""
 bayes_engine.py
 Multivariate Gaussian Discrete Bayesian Belief Updater +
 Thompson Sampling / UCB1 Multi-Armed Bandit Selector + Calibration Evaluator.
 """
-from __future__ import annotations
 
 import csv
 import math

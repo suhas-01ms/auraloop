@@ -1,8 +1,13 @@
-﻿"""
+from __future__ import annotations
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except Exception:
+    pass
+"""
 api_bridge.py
 FastAPI Server connecting mCube BLE/Android Bridge to Extractor, Bayes Engine, and LLM Agent.
 """
-from __future__ import annotations
 
 import asyncio
 import math

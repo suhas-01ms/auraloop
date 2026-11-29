@@ -1,4 +1,10 @@
-﻿"""
+from __future__ import annotations
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except Exception:
+    pass
+"""
 extractor.py
 Multi-Modal Biometric Feature Extractor & Indian Normative Calibration Engine.
 Strictly restricted to the 14 Consolidated Clinical Parameters:
@@ -8,7 +14,6 @@ Strictly restricted to the 14 Consolidated Clinical Parameters:
                   Intervention Adherence (0-100%), Response Magnitude,
                   Response Latency (sec), Perceived Intervention Effectiveness (1-10).
 """
-from __future__ import annotations
 
 import csv
 import math
