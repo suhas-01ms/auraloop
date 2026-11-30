@@ -20,12 +20,19 @@ def test_two_loop_bayesian_convergence_and_pushback():
     eng = BayesianBanditEngine()
     agent = ClinicalConversationalAgent()
     eng.apply_subjective_prior(stress_1_10=8, relax_1_10=3, hr_deviation=10.0)
-    arm1 = eng.recommend_arm()["arm_id"]
+    rec_arm = eng.recommend_arm()
 
-    # Test conversational pushback rerouting
-    _, intents = agent.respond("Please switch protocol, I hate this one", {"current_hr": 82.0, "baseline_hr": 72.0, "hr_deviation": 10.0, "hr_stability": 95.0, "signal_quality": 99.0, "rmssd_ms": 34.0}, eng, eng.recommend_arm(), 8, 3)
+    # Test conversational pushback rerouting on the active prescription
+    _, intents = agent.respond(
+        "Please switch protocol, I hate this one",
+        {"current_hr": 82.0, "baseline_hr": 72.0, "hr_deviation": 10.0, "hr_stability": 95.0, "signal_quality": 99.0, "rmssd_ms": 34.0},
+        eng,
+        rec_arm,
+        8,
+        3,
+    )
     assert intents["pushback"] is True
-    assert arm1 in eng.rejected_arms
+    assert rec_arm["arm_id"] in eng.rejected_arms
 
     # Loop 1 & Loop 2 convergence >= 85%
     eng.update_after_session("PHYSIOLOGICAL_SIGH", 84.0, 77.5, 9.5, -7.2, 100.0, 6.5, 14.0, 8, 3, 8, 98.0, 95.0)
