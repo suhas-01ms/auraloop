@@ -15,3 +15,5 @@ AuraLoopBridge/local.properties
 !AuraLoopBridge/app/libs/*.jar
 !data/**
 !logs/*.csv
+
+_archive/

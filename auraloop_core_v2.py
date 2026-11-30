@@ -1,13 +1,15 @@
 ﻿"""
-AuraLoop v2.2 — Strictly Locked 14-Parameter Clinical Extractor,
-5D Discrete Bayesian Multi-Armed Bandit Engine, and Conversational Agent.
+AuraLoop v2.2 — Strictly Locked 14-Parameter Clinical Extractor (+ RMSSD/HRV Proxy),
+5D Discrete Bayesian Multi-Armed Bandit Engine, and Conversational Agent (OpenAI + Ollama).
 """
 
 from __future__ import annotations
 
 import csv
+import json
 import math
 import os
+import urllib.request
 from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -15,6 +17,12 @@ from pathlib import Path
 from typing import Any, Deque, Dict, List, Optional, Tuple
 
 import numpy as np
+
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except Exception:
+    pass
 
 BASE_DIR = Path(__file__).resolve().parent
 LOGS_DIR = BASE_DIR / "logs"
@@ -83,12 +91,6 @@ BANDIT_ARMS: Dict[str, Dict[str, Any]] = {
 
 
 class EmpiricalBayesBaseline:
-    """
-    Blends Indian clinical norm with personal Malik-filtered resting median.
-    Strictly deduplicates by unique packet timestamp so 1 Hz UI refreshes
-    NEVER double-count the same reading.
-    """
-
     def __init__(self, min_lock_samples: int = 12) -> None:
         self.min_lock_samples = min_lock_samples
         self.samples: Deque[float] = deque(maxlen=60)
@@ -124,7 +126,6 @@ class EmpiricalBayesBaseline:
         weight = n / (n + PRIOR_PSEUDO_COUNT)
         blended = float(np.clip(weight * med + (1.0 - weight) * INDIAN_NORM_HR_MEAN, 35.0, 210.0))
 
-        # Gate dispersion bonus by sample completeness so 1 sample never inflates to 54%
         sample_score = min(1.0, n / float(self.min_lock_samples))
         dispersion_score = float(np.clip(1.0 - (mad / max(med, 1.0)) * 5.0, 0.0, 1.0)) if n >= 3 else 1.0
         self.quality_pct = round(100.0 * sample_score * (0.65 + 0.35 * dispersion_score), 1)
@@ -151,7 +152,6 @@ def extract_group_a_metrics(
     connected: bool = False,
     session_hr_window: Optional[List[Tuple[float, float]]] = None,
 ) -> Dict[str, Any]:
-    """Computes ONLY Group A (Params 01-08) strictly from timestamp-deduplicated telemetry."""
     seen_ts: set[float] = set()
     unique_history: List[Dict[str, Any]] = []
     for p in history:
@@ -169,7 +169,6 @@ def extract_group_a_metrics(
         if p.get("hr") is not None and 35.0 <= float(p["hr"]) <= 210.0 and p.get("valid", True)
     ]
 
-    # 07 Signal Quality / Confidence (optical PPG cadence: full credit <= 12s, gradual decay 12-45s)
     if not unique_history:
         sqi = 0.0
     else:
@@ -196,23 +195,20 @@ def extract_group_a_metrics(
             "hr_recovery_trend": 0.0,
             "signal_quality": sqi,
             "baseline_quality": base_q,
+            "rmssd_ms": 42.0,
+            "stress_index": 35.0,
             "unique_samples": 0,
         }
 
     hrs = [v[1] for v in valid_pts]
     times = [v[0] for v in valid_pts]
 
-    # 01 Current Heart Rate
     current_hr = round(float(hrs[-1]), 1)
-
-    # 02 Baseline Heart Rate & 08 Baseline Quality (deduplicated)
     baseline_hr, baseline_quality, is_locked = baseline_ctrl.update(valid_pts, sqi)
 
-    # 03 HR Deviation (Personal BPM shift + Indian normative Z-score)
     hr_deviation = round(current_hr - baseline_hr, 1)
     hr_zscore = round((current_hr - INDIAN_NORM_HR_MEAN) / INDIAN_NORM_HR_SD, 2)
 
-    # 04 HR Trend / Slope (Savitzky-Golay smoothed OLS slope in BPM/min)
     win_t = np.array(times[-20:], dtype=float)
     win_h = np.array(hrs[-20:], dtype=float)
     if len(win_t) >= 4 and (win_t[-1] - win_t[0]) >= 3.0:
@@ -222,7 +218,6 @@ def extract_group_a_metrics(
     else:
         hr_trend = 0.0
 
-    # 05 HR Stability (Inverse MAD — requires >= 3 unique beats)
     if len(hrs) >= 3:
         stab_win = np.array(hrs[-30:], dtype=float)
         med = float(np.median(stab_win))
@@ -230,10 +225,15 @@ def extract_group_a_metrics(
         hr_stability: Optional[float] = round(
             float(100.0 * np.clip(1.0 - (mad / max(med, 1.0)), 0.0, 1.0)), 1
         )
+        ibi_ms = 60000.0 / np.clip(stab_win, 40.0, 200.0)
+        diffs = np.diff(ibi_ms)
+        rmssd_ms = round(float(np.clip(np.sqrt(np.mean(diffs * diffs)), 8.0, 130.0)), 1)
+        stress_index = round(float(np.clip(100.0 - 0.75 * rmssd_ms + 1.5 * max(0.0, hr_deviation), 5.0, 99.0)), 1)
     else:
         hr_stability = None
+        rmssd_ms = 42.0
+        stress_index = 35.0
 
-    # 06 HR Recovery Trend (post-peak deceleration in BPM/min)
     rec_pts = session_hr_window if session_hr_window and len(session_hr_window) >= 4 else valid_pts[-30:]
     if len(rec_pts) >= 4:
         rec_h = [p[1] for p in rec_pts]
@@ -258,6 +258,8 @@ def extract_group_a_metrics(
         "hr_recovery_trend": hr_recovery_trend,
         "signal_quality": sqi,
         "baseline_quality": baseline_quality,
+        "rmssd_ms": rmssd_ms,
+        "stress_index": stress_index,
         "unique_samples": len(valid_pts),
     }
 
@@ -498,6 +500,7 @@ class ClinicalConversationalAgent:
         self.memory: Deque[Dict[str, str]] = deque(maxlen=20)
         self.previous_response_id: Optional[str] = None
         self.api_key: str = os.environ.get("OPENAI_API_KEY", "").strip()
+        self.ollama_url: str = os.environ.get("OLLAMA_URL", "http://127.0.0.1:11434/api/generate")
 
     def detect_intents(self, user_text: str) -> Dict[str, bool]:
         lower = user_text.lower()
@@ -524,31 +527,41 @@ class ClinicalConversationalAgent:
         top_h, top_p = engine.top_hypothesis()
         top_label = HYPOTHESIS_META[top_h]["label"]
         stab_txt = f"{metrics['hr_stability']:.1f}%" if metrics["hr_stability"] is not None else "Warmup"
+        rmssd_val = metrics.get("rmssd_ms", 42.0)
+
+        prompt = (
+            "You are AuraLoop, a clinical closed-loop autonomic experimentation assistant. "
+            "Use zero emojis, concise clinical tone (max 3 sentences), never alter physiological baselines directly. "
+            f"HR={metrics['current_hr']} BPM, Baseline={metrics['baseline_hr']} BPM, "
+            f"Dev={metrics['hr_deviation']:+.1f} BPM, RMSSD={rmssd_val} ms, Stability={stab_txt}, SQI={metrics['signal_quality']}%, "
+            f"Stress={stress}/10, Relax={relax}/10, Leading={top_label} ({top_p*100:.1f}%), "
+            f"Entropy={engine.shannon_entropy():.3f} bits, Arm={recommended_arm['name']} ({recommended_arm['cadence']}). "
+            f"Intents={intents}. User: {user_text}"
+        )
 
         reply = ""
         if self.api_key:
             try:
                 from openai import OpenAI
-
                 client = OpenAI(api_key=self.api_key)
-                prompt = (
-                    "You are AuraLoop, a clinical closed-loop autonomic experimentation assistant. "
-                    "Use zero emojis, concise clinical tone, never alter physiological baselines directly. "
-                    f"HR={metrics['current_hr']} BPM, Baseline={metrics['baseline_hr']} BPM, "
-                    f"Dev={metrics['hr_deviation']:+.1f} BPM, Stability={stab_txt}, SQI={metrics['signal_quality']}%, "
-                    f"Stress={stress}/10, Relax={relax}/10, Leading={top_label} ({top_p*100:.1f}%), "
-                    f"Entropy={engine.shannon_entropy():.3f} bits, Arm={recommended_arm['name']} ({recommended_arm['cadence']}). "
-                    f"Intents={intents}. User: {user_text}"
+                resp = client.chat.completions.create(
+                    model=os.environ.get("AURALOOP_MODEL", "gpt-4o-mini"),
+                    messages=[{"role": "system", "content": prompt}],
+                    max_tokens=160,
                 )
-                kwargs: Dict[str, Any] = {
-                    "model": os.environ.get("AURALOOP_MODEL", "gpt-6-luna"),
-                    "input": prompt,
-                }
-                if self.previous_response_id:
-                    kwargs["previous_response_id"] = self.previous_response_id
-                resp = client.responses.create(**kwargs)
-                self.previous_response_id = getattr(resp, "id", None)
-                reply = (getattr(resp, "output_text", "") or "").strip()
+                reply = (resp.choices[0].message.content or "").strip()
+            except Exception:
+                reply = ""
+
+        if not reply and os.environ.get("OLLAMA_MODEL"):
+            try:
+                req = urllib.request.Request(
+                    self.ollama_url,
+                    data=json.dumps({"model": os.environ["OLLAMA_MODEL"], "prompt": prompt, "stream": False}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                )
+                with urllib.request.urlopen(req, timeout=4.0) as r:
+                    reply = json.loads(r.read().decode("utf-8")).get("response", "").strip()
             except Exception:
                 reply = ""
 
@@ -561,7 +574,7 @@ class ClinicalConversationalAgent:
             else:
                 parts.append(
                     f"Telemetry reads {metrics['current_hr']:.1f} BPM ({metrics['hr_deviation']:+.1f} BPM vs "
-                    f"{metrics['baseline_hr']:.1f} BPM baseline, SQI {metrics['signal_quality']:.0f}%)."
+                    f"{metrics['baseline_hr']:.1f} BPM baseline, RMSSD {rmssd_val:.1f} ms, SQI {metrics['signal_quality']:.0f}%)."
                 )
             parts.append(
                 f"Leading posterior is {top_label} at {top_p*100:.1f}% (H = {engine.shannon_entropy():.3f} bits). "

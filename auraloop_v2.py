@@ -34,8 +34,8 @@ from auraloop_core_v2 import (
 BASE_DIR = Path(__file__).resolve().parent
 LIVE_STATE_PATH = BASE_DIR / "data" / "live_band_state.json"
 BLE_DAEMON_SCRIPT = BASE_DIR / "ble_daemon_v2.py"
-DEFAULT_NAME = "MSFP1045"
-DEFAULT_MAC = "BA:03:9C:36:65:5B"
+DEFAULT_NAME = "FireBoltt 039"
+DEFAULT_MAC = "F7:83:34:70:01:32"
 SESSION_DURATION_SEC = 60
 
 st.set_page_config(
@@ -296,8 +296,8 @@ def init_state() -> None:
     defaults: Dict[str, Any] = {
         "stage": "PAIRING",
         "connection_mode": None,
-        "selected_mac": DEFAULT_MAC,
-        "selected_name": DEFAULT_NAME,
+        "selected_mac": "F7:83:34:70:01:32",
+        "selected_name": "FireBoltt 039",
         "daemon_proc": None,
         "scanned_devices": [],
         "ble_filter_text": "",
@@ -419,7 +419,11 @@ def scan_ble_isolated() -> Tuple[List[Dict[str, Any]], Optional[str]]:
         if res.returncode != 0:
             err = (res.stderr or res.stdout or "Scanner failed").strip()
             return [], err[-300:]
-        return json.loads(res.stdout.strip() or "[]"), None
+        raw_out = (res.stdout or "").strip()
+        s_idx, e_idx = raw_out.find("["), raw_out.rfind("]")
+        if s_idx != -1 and e_idx != -1:
+            return json.loads(raw_out[s_idx:e_idx+1]), None
+        return [], "No JSON array returned by scanner"
     except Exception as exc:
         return [], f"{type(exc).__name__}: {exc}"
 
