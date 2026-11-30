@@ -17,3 +17,6 @@ AuraLoopBridge/local.properties
 !logs/*.csv
 
 _archive/
+
+data/live_band_state*.tmp
+.pytest_cache/
